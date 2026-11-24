@@ -41,6 +41,10 @@ class SocketService extends ChangeNotifier {
 
   // connection
   bool isConnected = false;
+
+  /// 한 번 연결을 시작한 뒤 서버와의 연결이 끊겼거나 재연결 중이면 true.
+  /// 게임 화면의 끊김 배너와 [_emitGame]의 전송 차단에 쓴다.
+  bool linkLost = false;
   String status = '대기 중';
   String? userId;
   String? roomCode;
@@ -510,6 +514,7 @@ class SocketService extends ChangeNotifier {
     _socket?.dispose();
     _socket = null;
     isConnected = false;
+    linkLost = false;
     status = '연결 중...';
     serverUrl = url;
     _log('연결 시도: $url');
@@ -544,6 +549,7 @@ class SocketService extends ChangeNotifier {
                   _restoreGames(_m(rm['activeGames'] ?? {}));
                 }
                 isConnected = true;
+                linkLost = false;
                 status = '입장 완료';
                 _log('방 입장 및 복원 완료');
                 notifyListeners();
@@ -552,6 +558,7 @@ class SocketService extends ChangeNotifier {
           } else {
             status = '입장 실패: ${map['reason'] ?? 'unknown'}';
             isConnected = false;
+            linkLost = true;
             _log('입장 실패: ${map['reason']}');
             notifyListeners();
           }
@@ -562,12 +569,14 @@ class SocketService extends ChangeNotifier {
     socket.onConnectError((e) {
       status = '연결 실패';
       isConnected = false;
+      linkLost = true;
       _log('연결 오류: $e');
       notifyListeners();
     });
 
     socket.onDisconnect((_) {
       isConnected = false;
+      linkLost = true;
       status = '연결 끊김';
       _log('연결 해제');
       notifyListeners();
@@ -1628,6 +1637,7 @@ class SocketService extends ChangeNotifier {
     _socket?.dispose();
     _socket = null;
     isConnected = false;
+    linkLost = false;
     status = '대기 중';
     userId = null;
     roomCode = null;
@@ -1959,6 +1969,8 @@ class SocketService extends ChangeNotifier {
   static const Map<String, String> _gameReasonMessages = {
     'not_joined': '방에 연결되어 있지 않아요.',
     'not_connected': '서버에 연결되어 있지 않아요. 잠시 후 다시 시도해 주세요.',
+    'link_lost': '연결이 끊겨서 보내지 못했어요. 다시 연결되면 한 번 더 눌러 주세요.',
+    'ack_timeout': '서버 응답이 늦어요. 연결 상태를 확인해 주세요.',
     'need_two_players': '두 사람이 모두 접속해야 해요.',
     'not_your_turn': '아직 내 차례가 아니에요.',
     'not your turn': '아직 내 차례가 아니에요.',
@@ -2019,37 +2031,74 @@ class SocketService extends ChangeNotifier {
     gameNotice = null;
   }
 
+  /// 게임 이벤트 ack를 기다리는 최대 시간. 넘기면 사용자에게 응답 지연을 알린다.
+  @visibleForTesting
+  Duration gameAckTimeout = const Duration(seconds: 8);
+
+  /// 테스트용 전송 계층. null이면 실제 소켓을 쓴다.
+  @visibleForTesting
+  bool Function()? debugTransportConnected;
+  @visibleForTesting
+  void Function(
+    String event,
+    Map<String, dynamic> payload,
+    void Function(dynamic) ack,
+  )?
+  debugTransportEmit;
+
   /// ack를 받아 거부 사유를 안내하는 게임 이벤트 전송.
+  ///
+  /// socket.io 클라이언트는 연결이 끊긴 동안의 emit을 버퍼에 쌓았다가 재연결 때 한꺼번에 보낸다.
+  /// 그러면 오래된 입력(예: 몇 초 전에 누른 주사위·카드)이 뒤늦게 실행되므로
+  /// 끊긴 동안에는 보내지 않고 안내만 띄운다. 연결된 상태로 보냈는데 ack가 오지 않으면
+  /// [gameAckTimeout] 뒤에 응답 지연을 안내한다(늦게 온 ack는 그대로 처리한다).
   void _emitGame(
     String event, [
     Map<String, dynamic>? payload,
     void Function(Map<String, dynamic> ack)? onAck,
   ]) {
     final socket = _socket;
-    if (socket == null) {
+    final testEmit = debugTransportEmit;
+    if (socket == null && testEmit == null) {
       _setGameNotice(_gameReasonMessages['not_connected']!);
       return;
     }
-    socket.emitWithAck(
-      event,
-      payload ?? <String, dynamic>{},
-      ack: (r) {
-        final map = _m(r);
-        final failed = map['ok'] == false || map['error'] != null;
-        final rawReason = map['reason'] ?? map['error'];
-        // 사유 없는 거부는 대개 이미 처리된 중복 요청(예: 두 기기가 동시에 보낸 타임아웃)이라 조용히 넘긴다.
-        if (failed && rawReason != null) {
-          final reason = '$rawReason';
-          _log('$event 거부: $reason');
-          if (!_silentGameReasons.contains(reason)) {
-            _setGameNotice(
-              _gameReasonMessages[reason] ?? '요청을 처리하지 못했어요. ($reason)',
-            );
-          }
+    final connected = debugTransportConnected?.call() ?? socket?.connected;
+    if (linkLost || connected != true) {
+      _setGameNotice(_gameReasonMessages['link_lost']!);
+      return;
+    }
+    var acked = false;
+    final timer = Timer(gameAckTimeout, () {
+      if (acked) return;
+      _log('$event 응답 지연');
+      _setGameNotice(_gameReasonMessages['ack_timeout']!);
+    });
+    void handleAck(dynamic r) {
+      acked = true;
+      timer.cancel();
+      final map = _m(r);
+      final failed = map['ok'] == false || map['error'] != null;
+      final rawReason = map['reason'] ?? map['error'];
+      // 사유 없는 거부는 대개 이미 처리된 중복 요청(예: 두 기기가 동시에 보낸 타임아웃)이라 조용히 넘긴다.
+      if (failed && rawReason != null) {
+        final reason = '$rawReason';
+        _log('$event 거부: $reason');
+        if (!_silentGameReasons.contains(reason)) {
+          _setGameNotice(
+            _gameReasonMessages[reason] ?? '요청을 처리하지 못했어요. ($reason)',
+          );
         }
-        onAck?.call(map);
-      },
-    );
+      }
+      onAck?.call(map);
+    }
+
+    final data = payload ?? <String, dynamic>{};
+    if (testEmit != null) {
+      testEmit(event, data, handleAck);
+    } else {
+      socket!.emitWithAck(event, data, ack: handleAck);
+    }
   }
 
   void clearLobbyStart() {
@@ -2540,14 +2589,11 @@ class SocketService extends ChangeNotifier {
 
   void _restoreGames(Map<String, dynamic> games) {
     try {
-      // 끊긴 동안 끝난 이어하기 게임이 "진행 중"으로 남지 않도록 응답에 없는 게임은 비활성화한다.
-      if (!games.containsKey('yut')) yutActive = false;
-      if (!games.containsKey('uno')) unoActive = false;
+      // 서버의 session:restore는 폭탄·마블만 activeGames로 돌려준다. 윷·원카드·고스톱은
+      // 로비 재개 때 game:*:state 이벤트로 따로 오므로, 응답에 없다고 비활성화하면
+      // 이벤트가 먼저 도착했을 때 진행 중인 판이 지워진다. 응답이 알려주는 게임만 정리한다.
       if (!games.containsKey('marble')) marbleActive = false;
       if (!games.containsKey('bomb')) bombActive = false;
-      if (!games.containsKey('gostop') && !gostopSettlementPending) {
-        gostopActive = false;
-      }
       if (games.containsKey('yut')) {
         final yut = _m(games['yut']);
         _applyYutState(yut);
