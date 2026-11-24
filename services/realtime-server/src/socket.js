@@ -888,6 +888,21 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
   // 서버 시작 직후 한 번 부른다: 재시작으로 끊긴 정산·타이머를 이어 붙인다.
   const recoverAfterRestart = async () => {
     const result = {};
+    // 진행 중인 판의 잠수 감시를 모두 다시 건다.
+    try {
+      let armed = 0;
+      for (const [gameType, adapter] of Object.entries(afkAdapters)) {
+        for (const key of await scanKeys(redis, adapter.key("*"))) {
+          const roomCode = roomCodeFromKey(adapter.key, key);
+          if (!roomCode) continue;
+          await afkWatcher.refresh(roomCode, gameType);
+          if (afkWatcher.has(roomCode, gameType)) armed += 1;
+        }
+      }
+      result.afkArmed = armed;
+    } catch (err) {
+      console.error(`[recover] afk re-arm failed: ${err.message}`);
+    }
     try {
       for (const key of await scanKeys(redis, marbleGameKey("*"))) {
         const raw = await redis.get(key);
@@ -1441,6 +1456,14 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
             restored.push("tank");
           }
         }
+
+        // 재접속한 판의 잠수 감시를 다시 건다(재시작으로 타이머가 사라졌을 수 있다). 이미 걸려 있고
+        // 상태가 같으면 시계는 그대로 둔다.
+        const afkTypes = new Set(restored);
+        if (activeGames.marble) afkTypes.add("marble");
+        await Promise.all([...afkTypes].filter((type) => afkAdapters[type])
+          .map((type) => afkWatcher.refresh(roomCode, type).catch((err) =>
+            console.error(`[afk] restore refresh failed: ${err.message}`))));
 
         ack({ ok: true, activeGames, restored });
       } catch (err) {
