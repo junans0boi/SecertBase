@@ -67,12 +67,14 @@ import {
   selectWeapon,
   fireTank,
   selectTankClass,
+  autoSelectTankClasses,
   timeoutTurn as timeoutTankTurn,
   viewFor as tankViewFor,
   battleSummary as tankBattleSummary,
   TANK_CLASS_IDS,
   WEAPON_IDS as TANK_WEAPON_IDS,
   TURN_TIME_MS as TANK_TURN_TIME_MS,
+  SELECT_TIME_MS as TANK_SELECT_TIME_MS,
 } from "./fortress-engine.js";
 
 import { createAfkWatcher, afkGameTypeForEvent } from "./game-afk.js";
@@ -801,8 +803,34 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       state: tankViewFor(state, null),
     });
   };
+  // select 단계 마감: 고르지 않은 사람에게 전차를 배정하고 전투를 시작한다. 이탈한 사람은 이후
+  // 기존 턴 시간 초과(연속 3회 기권)로 정리되므로 상대가 영구 대기하지 않는다.
+  const scheduleTankSelectTimer = (roomCode, state) => {
+    const marker = { gameId: state.gameId };
+    const handle = timerApi.setTimeout(() => {
+      tankTimers.delete(roomCode);
+      void withRoomLock(roomCode, async () => {
+        const raw = await redis.get(tankGameKey(roomCode));
+        if (!raw) return;
+        const current = JSON.parse(raw);
+        if (current.gameId !== marker.gameId || current.phase !== "select") return;
+        const result = autoSelectTankClasses(current);
+        if (!result.ok) return;
+        result.state.turnDeadline = Date.now() + TANK_TURN_TIME_MS;
+        await saveTank(roomCode, result.state);
+        await emitTankState(roomCode, "game:tank:updated", result.state);
+        scheduleTankTimer(roomCode, result.state);
+      }).catch((err) => console.error("[tank] select timer failed:", err.message));
+    }, Math.max(0, state.selectDeadline - Date.now()));
+    handle.unref?.();
+    tankTimers.set(roomCode, handle);
+  };
   const scheduleTankTimer = (roomCode, state) => {
     clearTankTimer(roomCode);
+    if (state.phase === "select" && state.selectDeadline) {
+      scheduleTankSelectTimer(roomCode, state);
+      return;
+    }
     if (state.phase !== "aiming" || !state.turnDeadline) return;
     const marker = { gameId: state.gameId, turnNumber: state.turnNumber, turn: state.turn };
     const handle = timerApi.setTimeout(() => {
@@ -845,12 +873,18 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       series: previous.series ?? { [p1]: 0, [p2]: 0 },
     });
     clearTankTimer(roomCode);
+    state.selectDeadline = Date.now() + TANK_SELECT_TIME_MS;
     await saveTank(roomCode, state);
     await emitTankState(roomCode, "game:tank:started", state);
+    scheduleTankTimer(roomCode, state);
   };
   // 재접속 시 진행 중인 탱크전의 턴 타이머가 없으면(서버 재시작 등) 다시 예약한다.
   const ensureTankTimer = (roomCode, state) => {
-    if (state?.phase === "aiming" && !tankTimers.has(roomCode)) scheduleTankTimer(roomCode, state);
+    if ((state?.phase === "aiming" || state?.phase === "select") && !tankTimers.has(roomCode)) {
+      // 재시작 전에 만들어진 판은 마감이 없을 수 있다: 지금부터 센다.
+      if (state.phase === "select" && !state.selectDeadline) state.selectDeadline = Date.now() + TANK_SELECT_TIME_MS;
+      scheduleTankTimer(roomCode, state);
+    }
   };
 
   // ── 턴제 게임 공통 잠수(AFK) 기권패 ──────────────────────────────────────────
@@ -1008,6 +1042,16 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       }
     } catch (err) {
       console.error(`[recover] bomb timer failed: ${err.message}`);
+    }
+    try {
+      for (const key of await scanKeys(redis, tankGameKey("*"))) {
+        const raw = await redis.get(key);
+        if (!raw) continue;
+        const roomCode = roomCodeFromKey(tankGameKey, key);
+        if (roomCode) ensureTankTimer(roomCode, JSON.parse(raw));
+      }
+    } catch (err) {
+      console.error(`[recover] tank timer failed: ${err.message}`);
     }
     try {
       result.settlements = await retryPendingForRoom(io);
@@ -2699,6 +2743,7 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       if (existing && existing.phase !== "result") {
         // 진행 중인 판: 거절하지 않고 요청자에게 이어서 보여준다.
         socket.emit("game:tank:started", tankViewFor(existing, userId));
+        ensureTankTimer(roomCode, existing);
         return ack({ ok: true, resumed: true });
       }
 
@@ -2706,8 +2751,10 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       // 판돈은 로비에서 합의된 서버 기록만 사용한다(payload의 stake 무시).
       const pending = await consumePendingGame(roomCode, "tank");
       const state = createFortressState(p1, p2, { stake: pending.stake, gameId: pending.gameId });
+      state.selectDeadline = Date.now() + TANK_SELECT_TIME_MS;
       await saveTank(roomCode, state);
       await emitTankState(roomCode, "game:tank:started", state);
+      scheduleTankTimer(roomCode, state);
       ack({ ok: true });
       });
     });
