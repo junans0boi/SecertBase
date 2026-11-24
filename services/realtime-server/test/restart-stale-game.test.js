@@ -43,7 +43,7 @@ test('nobody returns: AFK settles the game as a forfeit before the cleanup grace
   await f.recover();
   f.tick(90_001);
   await flush();
-  assert.deepEqual(events, [['forfeit', A], ['ended', 'forfeit']]);
+  assert.deepEqual(events, [['ended', 'forfeit'], ['forfeit', A]]); // 서버 상태 확정(ended) 뒤에 기권 안내가 나간다
   assert.equal(f.results.length, 1, 'the forfeit is recorded before any cleanup');
 });
 
