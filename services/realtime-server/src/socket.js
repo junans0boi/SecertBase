@@ -399,6 +399,7 @@ const withLobbyLock = (key, fn) => {
 const roomKey = (roomCode) => `room:${roomCode}:state`;
 const bombGameKey = (roomCode) => `bomb:${roomCode}:game`;
 // 폭발로 판 키가 지워져도 재대결이 제한 시간을 이어받게 직전 판의 설정만 남긴다.
+const marbleLastKey = (roomCode) => `marble:${roomCode}:last`;
 const bombLastKey = (roomCode) => `bomb:${roomCode}:last`;
 const BOMB_LAST_TTL_SEC = 3600;
 const gameLobbyKey = (roomCode, gameType) => `lobby:${roomCode}:${gameType}`;
@@ -932,6 +933,27 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
   const afkWatcher = createAfkWatcher({ io, redis, timerApi, withRoomLock, adapters: afkAdapters });
   const allowReaction = createReactionLimiter();
 
+  // 마블 판 생성(신규·재시작 공용). 캐릭터는 참가자·허용 목록으로 걸러 신뢰하지 않는다.
+  const startMarbleGame = async (roomCode, player1, player2, rawCharacters) => {
+    const characters = Object.fromEntries(
+      Object.entries(rawCharacters && typeof rawCharacters === "object" ? rawCharacters : {})
+        .filter(([player, character]) => [player1, player2].includes(player) && marbleCharacterIds.includes(character)),
+    );
+    const gameState = createMarbleGameState(player1, player2, { characters });
+    const { rows: p1Rows } = await query('SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1', [player1]);
+    const { rows: p2Rows } = await query('SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1', [player2]);
+    const [p1Info, p2Info] = await Promise.all([
+      p1Rows[0]?.UserId ? getEquippedItemsInfo(p1Rows[0].UserId) : Promise.resolve({}),
+      p2Rows[0]?.UserId ? getEquippedItemsInfo(p2Rows[0].UserId) : Promise.resolve({}),
+    ]);
+    gameState.equippedItems = { [player1]: p1Info, [player2]: p2Info };
+    await redis.set(marbleGameKey(roomCode), JSON.stringify(gameState), "EX", 7200);
+  // 판 키는 종료 때 지워지므로 재대결이 이어받을 캐릭터 선택을 따로 남긴다.
+  await redis.set(marbleLastKey(roomCode), JSON.stringify({ characters }), "EX", 7200);
+    emitMarbleState(io, roomCode, "game:marble:state", gameState);
+    return gameState;
+  };
+
   // 서버 시작 직후 한 번 부른다: 재시작으로 끊긴 정산·타이머를 이어 붙인다.
   const recoverAfterRestart = async () => {
     const result = {};
@@ -1026,7 +1048,7 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         return restarted;
       }
     } else if (gameType === "marble") {
-      const previousText = await redis.get(marbleGameKey(roomCode));
+      const previousText = (await redis.get(marbleGameKey(roomCode))) ?? (await redis.get(marbleLastKey(roomCode)));
       const previous = previousText ? JSON.parse(previousText) : {};
       await startMarbleGame(roomCode, p1, p2, previous.characters ?? {});
     } else if (gameType === "tank") {
@@ -1884,25 +1906,6 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
     });
 
     // ─── 마블 게임 핸들러 ────────────────────────────────────────────────────────
-
-    // 마블 판 생성(신규·재시작 공용). 캐릭터는 참가자·허용 목록으로 걸러 신뢰하지 않는다.
-    const startMarbleGame = async (roomCode, player1, player2, rawCharacters) => {
-      const characters = Object.fromEntries(
-        Object.entries(rawCharacters && typeof rawCharacters === "object" ? rawCharacters : {})
-          .filter(([player, character]) => [player1, player2].includes(player) && marbleCharacterIds.includes(character)),
-      );
-      const gameState = createMarbleGameState(player1, player2, { characters });
-      const { rows: p1Rows } = await query('SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1', [player1]);
-      const { rows: p2Rows } = await query('SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1', [player2]);
-      const [p1Info, p2Info] = await Promise.all([
-        p1Rows[0]?.UserId ? getEquippedItemsInfo(p1Rows[0].UserId) : Promise.resolve({}),
-        p2Rows[0]?.UserId ? getEquippedItemsInfo(p2Rows[0].UserId) : Promise.resolve({}),
-      ]);
-      gameState.equippedItems = { [player1]: p1Info, [player2]: p2Info };
-      await redis.set(marbleGameKey(roomCode), JSON.stringify(gameState), "EX", 7200);
-      emitMarbleState(io, roomCode, "game:marble:state", gameState);
-      return gameState;
-    };
 
     socket.on("game:marble:new", async (payload, ackRaw) => {
       const ack = normalizeAck(ackRaw);
