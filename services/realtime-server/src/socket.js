@@ -1309,35 +1309,37 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
 
       const { gameType, character } = parsed.data;
       const key = gameLobbyKey(roomCode, gameType);
-      const lobbyText = await redis.get(key);
-      if (!lobbyText) {
-        ack({ ok: false, reason: "lobby_not_found" });
-        return;
-      }
+      await withLobbyLock(key, async () => {
+        const lobbyText = await redis.get(key);
+        if (!lobbyText) {
+          ack({ ok: false, reason: "lobby_not_found" });
+          return;
+        }
 
-      const lobby = normalizeLobby(JSON.parse(lobbyText), getPresence(io, roomCode));
-      if (!lobby.players.includes(userId)) {
-        ack({ ok: false, reason: "not_in_lobby" });
-        return;
-      }
+        const lobby = normalizeLobby(JSON.parse(lobbyText), getPresence(io, roomCode));
+        if (!lobby.players.includes(userId)) {
+          ack({ ok: false, reason: "not_in_lobby" });
+          return;
+        }
 
-      const takenBy = Object.entries(lobby.characterSelections).find(
-        ([player, selected]) => player !== userId && selected === character,
-      )?.[0];
-      if (takenBy) {
-        ack({ ok: false, reason: "character_taken", takenBy });
-        return;
-      }
+        const takenBy = Object.entries(lobby.characterSelections).find(
+          ([player, selected]) => player !== userId && selected === character,
+        )?.[0];
+        if (takenBy) {
+          ack({ ok: false, reason: "character_taken", takenBy });
+          return;
+        }
 
-      lobby.characterSelections = {
-        ...lobby.characterSelections,
-        [userId]: character,
-      };
-      lobby.updatedAt = Date.now();
+        lobby.characterSelections = {
+          ...lobby.characterSelections,
+          [userId]: character,
+        };
+        lobby.updatedAt = Date.now();
 
-      await redis.set(key, JSON.stringify(lobby), "EX", 1800);
-      emitLobby(io, roomCode, lobby);
-      ack({ ok: true, lobby: { ...lobby, profileEmojis: getPresenceProfiles(io, roomCode), nicknames: getPresenceNicknames(io, roomCode) } });
+        await redis.set(key, JSON.stringify(lobby), "EX", 1800);
+        emitLobby(io, roomCode, lobby);
+        ack({ ok: true, lobby: { ...lobby, profileEmojis: getPresenceProfiles(io, roomCode), nicknames: getPresenceNicknames(io, roomCode) } });
+      });
     });
 
     socket.on("game:lobby:start", async (payload, ackRaw) => {
@@ -1357,82 +1359,84 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
 
       const { gameType } = parsed.data;
       const key = gameLobbyKey(roomCode, gameType);
-      const lobbyText = await redis.get(key);
-      if (!lobbyText) {
-        ack({ ok: false, reason: "lobby_not_found" });
-        return;
-      }
+      await withLobbyLock(key, async () => {
+        const lobbyText = await redis.get(key);
+        if (!lobbyText) {
+          ack({ ok: false, reason: "lobby_not_found" });
+          return;
+        }
 
-      const lobby = normalizeLobby(JSON.parse(lobbyText), getPresence(io, roomCode));
-      if (lobby.host !== userId) {
-        ack({ ok: false, reason: "not_host" });
-        return;
-      }
-      if (lobby.players.length < 2) {
-        ack({ ok: false, reason: "need_two_players" });
-        return;
-      }
-      if (gameType === 'gostop' && !GOSTOP_STAKES.has(lobby.stake ?? 0)) {
-        ack({ ok: false, reason: "invalid_stake" });
-        return;
-      }
-      if (lobbyNeedsReady(lobby) && !lobbyAllReady(lobby)) {
-        ack({ ok: false, reason: "partner_not_ready" });
-        return;
-      }
-      const startGate = await GAME_MODULE_BY_LOBBY_TYPE.get(gameType)?.checkLobbyStart?.(lobby, kit);
-      if (startGate && startGate.ok === false) {
-        ack({ ok: false, reason: startGate.reason });
-        return;
-      }
-      // 이전 판의 정산이 실패해 남아 있으면 새 판이 시작되기 전에 다시 정산한다.
-      await retryPendingForRoom(io, roomCode).catch((err) => console.error(`[settle] retry failed: ${err.message}`));
-      const stakeForGame = STAKE_GAME_TYPES.has(gameType) ? (lobby.stake ?? 0) : 0;
-      const gameId = randomUUID();
-      // 생성 이벤트는 이 서버 기록에서만 판돈을 가져온다(클라이언트 payload 무시).
-      await redis.set(
-        pendingGameKey(roomCode, stakeFamily(gameType)),
-        JSON.stringify({ gameId, gameType, stake: stakeForGame, options: lobby.options, host: lobby.host, players: lobby.players, createdAt: Date.now() }),
-        "EX",
-        PENDING_GAME_TTL_SEC,
-      );
-      const metadata = gameType === "yut"
-        ? {
-            yutBgm: randomYutBgm(),
-            stake: stakeForGame,
-            gameId,
-            options: lobby.options,
-          }
-        : { stake: stakeForGame, gameId, options: lobby.options };
-      // 게임 2.0 모듈은 서버가 로비 시작과 함께 판을 만든다(게임 화면에는 시작 버튼이 없다).
-      const lobbyModule = GAME_MODULE_BY_LOBBY_TYPE.get(gameType);
-      if (lobbyModule?.startFromLobby) metadata.serverStart = true;
-      await redis.del(key);
-      io.to(roomCode).emit("game:lobby:started", {
-        gameType,
-        host: lobby.host,
-        players: lobby.players,
-        profileEmojis: getPresenceProfiles(io, roomCode),
-        nicknames: getPresenceNicknames(io, roomCode),
-        metadata,
-        at: Date.now(),
-      });
-      if (lobbyModule?.startFromLobby) {
-        await redis.del(pendingGameKey(roomCode, stakeFamily(gameType)));
-        const ordered = await getOrderedPlayers(roomCode, lobby.players);
-        await lobbyModule.startFromLobby(roomCode, kit, {
-          players: ordered.length === lobby.players.length ? ordered : lobby.players,
-          options: lobby.options,
-          gameId,
-          stake: stakeForGame,
+        const lobby = normalizeLobby(JSON.parse(lobbyText), getPresence(io, roomCode));
+        if (lobby.host !== userId) {
+          ack({ ok: false, reason: "not_host" });
+          return;
+        }
+        if (lobby.players.length < 2) {
+          ack({ ok: false, reason: "need_two_players" });
+          return;
+        }
+        if (gameType === 'gostop' && !GOSTOP_STAKES.has(lobby.stake ?? 0)) {
+          ack({ ok: false, reason: "invalid_stake" });
+          return;
+        }
+        if (lobbyNeedsReady(lobby) && !lobbyAllReady(lobby)) {
+          ack({ ok: false, reason: "partner_not_ready" });
+          return;
+        }
+        const startGate = await GAME_MODULE_BY_LOBBY_TYPE.get(gameType)?.checkLobbyStart?.(lobby, kit);
+        if (startGate && startGate.ok === false) {
+          ack({ ok: false, reason: startGate.reason });
+          return;
+        }
+        // 이전 판의 정산이 실패해 남아 있으면 새 판이 시작되기 전에 다시 정산한다.
+        await retryPendingForRoom(io, roomCode).catch((err) => console.error(`[settle] retry failed: ${err.message}`));
+        const stakeForGame = STAKE_GAME_TYPES.has(gameType) ? (lobby.stake ?? 0) : 0;
+        const gameId = randomUUID();
+        // 생성 이벤트는 이 서버 기록에서만 판돈을 가져온다(클라이언트 payload 무시).
+        await redis.set(
+          pendingGameKey(roomCode, stakeFamily(gameType)),
+          JSON.stringify({ gameId, gameType, stake: stakeForGame, options: lobby.options, host: lobby.host, players: lobby.players, createdAt: Date.now() }),
+          "EX",
+          PENDING_GAME_TTL_SEC,
+        );
+        const metadata = gameType === "yut"
+          ? {
+              yutBgm: randomYutBgm(),
+              stake: stakeForGame,
+              gameId,
+              options: lobby.options,
+            }
+          : { stake: stakeForGame, gameId, options: lobby.options };
+        // 게임 2.0 모듈은 서버가 로비 시작과 함께 판을 만든다(게임 화면에는 시작 버튼이 없다).
+        const lobbyModule = GAME_MODULE_BY_LOBBY_TYPE.get(gameType);
+        if (lobbyModule?.startFromLobby) metadata.serverStart = true;
+        await redis.del(key);
+        io.to(roomCode).emit("game:lobby:started", {
+          gameType,
           host: lobby.host,
-          lobbyType: gameType,
-          startsAt: Date.now() + LOBBY_COUNTDOWN_MS,
-          characterSelections: lobby.characterSelections,
+          players: lobby.players,
+          profileEmojis: getPresenceProfiles(io, roomCode),
+          nicknames: getPresenceNicknames(io, roomCode),
           metadata,
+          at: Date.now(),
         });
-      }
-      ack({ ok: true });
+        if (lobbyModule?.startFromLobby) {
+          await redis.del(pendingGameKey(roomCode, stakeFamily(gameType)));
+          const ordered = await getOrderedPlayers(roomCode, lobby.players);
+          await lobbyModule.startFromLobby(roomCode, kit, {
+            players: ordered.length === lobby.players.length ? ordered : lobby.players,
+            options: lobby.options,
+            gameId,
+            stake: stakeForGame,
+            host: lobby.host,
+            lobbyType: gameType,
+            startsAt: Date.now() + LOBBY_COUNTDOWN_MS,
+            characterSelections: lobby.characterSelections,
+            metadata,
+          });
+        }
+        ack({ ok: true });
+      });
     });
 
     // 재접속 시 게임 세션 복원
