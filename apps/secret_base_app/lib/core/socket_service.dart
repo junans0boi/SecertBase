@@ -2589,14 +2589,11 @@ class SocketService extends ChangeNotifier {
 
   void _restoreGames(Map<String, dynamic> games) {
     try {
-      // 끊긴 동안 끝난 이어하기 게임이 "진행 중"으로 남지 않도록 응답에 없는 게임은 비활성화한다.
-      if (!games.containsKey('yut')) yutActive = false;
-      if (!games.containsKey('uno')) unoActive = false;
+      // 서버의 session:restore는 폭탄·마블만 activeGames로 돌려준다. 윷·원카드·고스톱은
+      // 로비 재개 때 game:*:state 이벤트로 따로 오므로, 응답에 없다고 비활성화하면
+      // 이벤트가 먼저 도착했을 때 진행 중인 판이 지워진다. 응답이 알려주는 게임만 정리한다.
       if (!games.containsKey('marble')) marbleActive = false;
       if (!games.containsKey('bomb')) bombActive = false;
-      if (!games.containsKey('gostop') && !gostopSettlementPending) {
-        gostopActive = false;
-      }
       if (games.containsKey('yut')) {
         final yut = _m(games['yut']);
         _applyYutState(yut);
