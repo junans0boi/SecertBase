@@ -29,7 +29,11 @@ import '../../v2/v2.dart';
 const _kUnrankedGames = {'telepathy', 'dice'};
 
 class ArcadeScreen extends StatefulWidget {
-  const ArcadeScreen({super.key});
+  /// 테스트에서 로그인 없이 잔액·기록 조회를 흉내 내기 위한 토큰.
+  @visibleForTesting
+  final String? debugToken;
+
+  const ArcadeScreen({super.key, this.debugToken});
 
   @override
   State<ArcadeScreen> createState() => _ArcadeScreenState();
@@ -43,6 +47,13 @@ class _ArcadeScreenState extends State<ArcadeScreen> {
 
   // gameType → {wins, losses, total}
   Map<String, Map<String, int>> _records = {};
+
+  // 잔액·기록 조회 실패 여부(둘 중 하나라도 실패하면 재시도 안내를 보인다).
+  bool _balanceFailed = false;
+  bool _recordsFailed = false;
+  bool get _loadFailed => _balanceFailed || _recordsFailed;
+
+  String? get _token => widget.debugToken ?? _auth.token;
 
   @override
   void initState() {
@@ -66,7 +77,7 @@ class _ArcadeScreenState extends State<ArcadeScreen> {
   }
 
   Future<void> _fetchBalance() async {
-    final token = _auth.token;
+    final token = _token;
     if (token == null) return;
     try {
       final res = await http.get(
@@ -82,14 +93,19 @@ class _ArcadeScreenState extends State<ArcadeScreen> {
           _balance = data['balance'] as int;
           _bonusClaimed =
               lastBonus != null && lastBonus.substring(0, 10) == today;
+          _balanceFailed = false;
         });
+      } else {
+        setState(() => _balanceFailed = true);
       }
-    } catch (_) {}
+    } catch (_) {
+      if (mounted) setState(() => _balanceFailed = true);
+    }
   }
 
   Future<void> _claimBonus() async {
     if (_bonusClaimed || _bonusLoading) return;
-    final token = _auth.token;
+    final token = _token;
     if (token == null) return;
     setState(() => _bonusLoading = true);
     try {
@@ -112,14 +128,18 @@ class _ArcadeScreenState extends State<ArcadeScreen> {
   }
 
   Future<void> _fetchRecords() async {
-    final token = _auth.token;
+    final token = _token;
     if (token == null) return;
     try {
       final res = await http.get(
         Uri.parse('${_auth.baseUrl}/api/arcade/records'),
         headers: {'Authorization': 'Bearer $token'},
       );
-      if (!mounted || res.statusCode != 200) return;
+      if (!mounted) return;
+      if (res.statusCode != 200) {
+        setState(() => _recordsFailed = true);
+        return;
+      }
       final data = jsonDecode(res.body);
       final raw = data['records'] as Map<String, dynamic>? ?? {};
       final parsed = <String, Map<String, int>>{};
@@ -132,8 +152,17 @@ class _ArcadeScreenState extends State<ArcadeScreen> {
           'total': (v['total'] as num?)?.toInt() ?? 0,
         };
       }
-      setState(() => _records = parsed);
-    } catch (_) {}
+      setState(() {
+        _records = parsed;
+        _recordsFailed = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _recordsFailed = true);
+    }
+  }
+
+  Future<void> _retryLoad() async {
+    await Future.wait([_fetchBalance(), _fetchRecords()]);
   }
 
   String _formatCoins(int v) {
@@ -490,6 +519,10 @@ class _ArcadeScreenState extends State<ArcadeScreen> {
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(20, 4, 20, 32),
             children: [
+              if (_loadFailed) ...[
+                _LoadFailedNotice(onRetry: _retryLoad),
+                const SizedBox(height: 12),
+              ],
               _Attendance(
                 claimed: _bonusClaimed,
                 loading: _bonusLoading,
@@ -612,6 +645,37 @@ class _ArcadeScreenState extends State<ArcadeScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _LoadFailedNotice extends StatelessWidget {
+  final VoidCallback onRetry;
+
+  const _LoadFailedNotice({required this.onRetry});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: const Key('arcade_load_failed'),
+      padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFDECEA),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.error_outline, size: 18, color: Color(0xFFB3261E)),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Text(
+              '코인 잔액과 전적을 불러오지 못했어요.',
+              style: TextStyle(fontSize: 13, color: Color(0xFF5F1410)),
+            ),
+          ),
+          TextButton(onPressed: onRetry, child: const Text('다시 시도')),
+        ],
       ),
     );
   }
