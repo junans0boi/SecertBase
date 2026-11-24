@@ -79,10 +79,8 @@ test('a marble game in order_countdown is watched too (waitingOn is not null)', 
   await f.redis.set(key(f), JSON.stringify(state), 'EX', 7200);
   await f.recover();
   const forfeits = watch(f);
-  // 카운트다운이 끝나 상태가 바뀌면 90초 시점에 다시 세기 시작하고, 그 뒤에도 잠수면 기권이다.
+  // 카운트다운이 끝나 판이 던지기 단계로 넘어가면 그때부터 90초를 센다(재시작 정리 유예 150초 안에 기권).
   f.tick(3_001);
-  await flush();
-  f.tick(87_000);
   await flush();
   assert.equal(forfeits.length, 0);
   f.tick(90_001);

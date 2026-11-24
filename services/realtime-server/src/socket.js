@@ -9,6 +9,9 @@ import {
   registerGameSessionHandlers,
   resolveLobbyJoinForResume,
   cleanupGameSessionOnDisconnect,
+  maybeCleanupGame,
+  RESUMABLE_GAME_TYPES,
+  activeGameKey,
   SESSION_CLEANUP_GRACE_MS,
 } from "./game-session.js";
 import { query } from "./db.js";
@@ -671,6 +674,8 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
     latestState.orderCountdownUntil = null;
     await redis.set(marbleGameKey(roomCode), JSON.stringify(latestState), "EX", 7200);
     emitMarbleState(io, roomCode, "game:marble:state", latestState, { orderReady: true });
+    // 서버가 상태를 바꿨으니 잠수 감시 시계를 지금부터 다시 센다.
+    await afkWatcher.refresh(roomCode, "marble");
   });
   const scheduleMarbleCountdown = (roomCode, state) => {
     if (!state || state.phase !== "order_countdown" || state.winner) return;
@@ -926,6 +931,23 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
   // 서버 시작 직후 한 번 부른다: 재시작으로 끊긴 정산·타이머를 이어 붙인다.
   const recoverAfterRestart = async () => {
     const result = {};
+    // 재시작 직후에는 뷰어가 0명이다. 진행 중인 이어하기 판마다 정리 유예(150초)를 걸어 첫 접속자가
+    // 판을 "오래된 상태"로 오인해 정산 없이 지우지 않게 한다. 잠수 기권(90초)이 먼저 와서 정산한다.
+    try {
+      let graced = 0;
+      for (const gameType of RESUMABLE_GAME_TYPES) {
+        const keyFn = (roomCode) => activeGameKey(roomCode, gameType);
+        for (const key of await scanKeys(redis, keyFn("*"))) {
+          const roomCode = roomCodeFromKey(keyFn, key);
+          if (!roomCode) continue;
+          await maybeCleanupGame(io, redis, roomCode, gameType, sessionScheduler);
+          graced += 1;
+        }
+      }
+      result.cleanupGraceArmed = graced;
+    } catch (err) {
+      console.error(`[recover] cleanup grace failed: ${err.message}`);
+    }
     // 진행 중인 판의 잠수 감시를 모두 다시 건다.
     try {
       let armed = 0;
