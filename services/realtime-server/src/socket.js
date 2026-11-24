@@ -437,6 +437,14 @@ async function consumePendingGame(roomCode, gameType) {
   }
 }
 
+// `${prefix}${roomCode}${suffix}` 꼴 키에서 방 코드를 뽑는다(keyFn("*")로 모양을 알아낸다).
+const roomCodeFromKey = (keyFn, key) => {
+  const [prefix, suffix] = keyFn("*").split("*");
+  return key.startsWith(prefix) && key.endsWith(suffix) && key.length > prefix.length + suffix.length
+    ? key.slice(prefix.length, key.length - suffix.length)
+    : null;
+};
+
 const randomYutBgm = () => `yut${Math.floor(Math.random() * 3) + 1}.mp3`;
 
 const defaultState = {
@@ -644,6 +652,38 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
     bombTimers.set(roomCode, handle);
   };
 
+  // 마블 선공 카운트다운: orderCountdownUntil 기준 서버 타이머. 재시작·재접속 뒤에도 다시 건다.
+  const marbleCountdownTimers = new Map(); // roomCode → { handle, gameId, until }
+  const clearMarbleCountdown = (roomCode) => {
+    const entry = marbleCountdownTimers.get(roomCode);
+    if (entry) timerApi.clearTimeout(entry.handle);
+    marbleCountdownTimers.delete(roomCode);
+  };
+  const finishMarbleCountdown = (roomCode, gameId) => withRoomLock(roomCode, async () => {
+    const latestText = await redis.get(marbleGameKey(roomCode));
+    if (!latestText) return;
+    const latestState = JSON.parse(latestText);
+    if (latestState.id !== gameId || latestState.phase !== "order_countdown") return;
+    latestState.phase = "throwing";
+    latestState.orderCountdownUntil = null;
+    await redis.set(marbleGameKey(roomCode), JSON.stringify(latestState), "EX", 7200);
+    emitMarbleState(io, roomCode, "game:marble:state", latestState, { orderReady: true });
+  });
+  const scheduleMarbleCountdown = (roomCode, state) => {
+    if (!state || state.phase !== "order_countdown" || state.winner) return;
+    const until = Number(state.orderCountdownUntil) || Date.now();
+    const existing = marbleCountdownTimers.get(roomCode);
+    if (existing && existing.gameId === state.id && existing.until === until) return;
+    clearMarbleCountdown(roomCode);
+    const handle = timerApi.setTimeout(() => {
+      if (marbleCountdownTimers.get(roomCode)?.handle === handle) marbleCountdownTimers.delete(roomCode);
+      void finishMarbleCountdown(roomCode, state.id)
+        .catch((err) => console.error(`marble order countdown error: ${err.message}`));
+    }, Math.max(0, until - Date.now()));
+    handle?.unref?.();
+    marbleCountdownTimers.set(roomCode, { handle, gameId: state.id, until });
+  };
+
   // 이어하기 게임: 마지막 뷰어가 나가도 유예 시간 동안은 상태를 지우지 않는다.
   const sessionCleanupTimers = new Map();
   const scheduleSessionCleanup = (key, run, delayMs) => {
@@ -785,7 +825,8 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       waitingOn: (s) => {
         if (s.winner || s.winReason === "timeout_draw") return null;
         if (s.phase === "roll_order") return notPicked(s.startRolls, s.playersOrder ?? []);
-        if (s.phase === "order_countdown") return null;
+        // 카운트다운 중에도 선공 차례인 사람을 기다리는 것으로 본다(타이머가 유실돼도 판이 영원히 멈추지 않게).
+        if (s.phase === "order_countdown") return s.currentTurn ?? null;
         if (s.pendingLandAction?.userId) return s.pendingLandAction.userId;
         return s.currentTurn ?? null;
       },
@@ -848,6 +889,16 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
   const recoverAfterRestart = async () => {
     const result = {};
     try {
+      for (const key of await scanKeys(redis, marbleGameKey("*"))) {
+        const raw = await redis.get(key);
+        if (!raw) continue;
+        const roomCode = roomCodeFromKey(marbleGameKey, key);
+        if (roomCode) scheduleMarbleCountdown(roomCode, JSON.parse(raw));
+      }
+    } catch (err) {
+      console.error(`[recover] marble countdown failed: ${err.message}`);
+    }
+    try {
       result.settlements = await retryPendingForRoom(io);
     } catch (err) {
       console.error(`[recover] settlement retry failed: ${err.message}`);
@@ -858,6 +909,7 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
   io.httpServer?.once("close", () => {
     for (const roomCode of [...bombTimers.keys()]) clearBombTimer(roomCode);
     for (const key of [...sessionCleanupTimers.keys()]) cancelSessionCleanup(key);
+    for (const roomCode of [...marbleCountdownTimers.keys()]) clearMarbleCountdown(roomCode);
     for (const roomCode of [...tankTimers.keys()]) clearTankTimer(roomCode);
     afkWatcher.clearAll();
     for (const mod of GAME_MODULES) mod.dispose?.();
@@ -1347,6 +1399,8 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
           const game = JSON.parse(marbleGame);
           if (game.playersOrder && !game.winner) {
             activeGames.marble = serializeMarbleGame(game);
+            // 서버가 재시작됐다면 카운트다운 타이머가 사라졌으니 다시 건다.
+            scheduleMarbleCountdown(roomCode, game);
           }
         }
 
@@ -1814,24 +1868,7 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         emitMarbleState(io, roomCode, "game:marble:state", gameState, { by: userId });
         ack({ ok: true, gameState: serializeMarbleGame(gameState) });
 
-        if (gameState.phase === "order_countdown") {
-          setTimeout(async () => {
-            try {
-              await withRoomLock(roomCode, async () => {
-                const latestText = await redis.get(marbleGameKey(roomCode));
-                if (!latestText) return;
-                const latestState = JSON.parse(latestText);
-                if (latestState.id !== gameState.id || latestState.phase !== "order_countdown") return;
-                latestState.phase = "throwing";
-                latestState.orderCountdownUntil = null;
-                await redis.set(marbleGameKey(roomCode), JSON.stringify(latestState), "EX", 7200);
-                emitMarbleState(io, roomCode, "game:marble:state", latestState, { orderReady: true });
-              });
-            } catch (err) {
-              console.error(`marble order countdown error: ${err.message}`);
-            }
-          }, 3000);
-        }
+        scheduleMarbleCountdown(roomCode, gameState);
       });
     });
 
