@@ -33,11 +33,12 @@ hooks.deregister();
 
 export class MemoryRedis {
   values = new Map();
-  async get(key) {
+  #read(key) {
     const item = this.values.get(key);
     if (!item || item.expiresAt <= Date.now()) { this.values.delete(key); return null; }
     return item.value;
   }
+  async get(key) { return this.#read(key); }
   async set(key, value, ...args) {
     if (args.includes('NX') && await this.get(key) !== null) return null;
     const seconds = args[args.indexOf('EX') + 1];
@@ -45,6 +46,18 @@ export class MemoryRedis {
     return 'OK';
   }
   async del(key) { return Number(this.values.delete(key)); }
+  async mget(...keys) { return keys.flat().map(key => this.#read(key)); }
+  sets = new Map();
+  async sadd(key, ...members) { const s = this.sets.get(key) ?? new Set(); members.forEach(m => s.add(m)); this.sets.set(key, s); return members.length; }
+  async srem(key, ...members) { const s = this.sets.get(key); if (!s) return 0; members.forEach(m => s.delete(m)); return members.length; }
+  async smembers(key) { return [...(this.sets.get(key) ?? [])]; }
+  // 단일 페이지로 끝나는 SCAN(글롭 * 만 지원).
+  async scan(_cursor, _match, pattern) {
+    const re = new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
+    const keys = [];
+    for (const key of [...this.values.keys()]) if (await this.get(key) !== null && re.test(key)) keys.push(key);
+    return ['0', keys];
+  }
 }
 
 export const flush = async () => { for (let i = 0; i < 10; i++) await new Promise(setImmediate); };
@@ -78,7 +91,7 @@ export async function fixture(t, { players = 2 } = {}) {
   // Advance only the game's timer boundary. Socket.IO keeps real timers so its
   // transport close callbacks cannot be cancelled by a global clock reset.
   const pendingTimers = new Set();
-  registerSocketHandlers(io, { timerApi: {
+  const handlers = registerSocketHandlers(io, { timerApi: {
     setTimeout(fn, delay) {
       const handle = { fn, deadline: Date.now() + delay, unref() {} };
       pendingTimers.add(handle);
@@ -104,7 +117,7 @@ export async function fixture(t, { players = 2 } = {}) {
     await flush();
     assert.equal(pendingTimers.size, 0, 'server close must clear pending game timers');
   });
-  for (const userId of [11, 22].slice(0, players)) {
+  const connect = async userId => {
     const client = createClient(`http://127.0.0.1:${httpServer.address().port}`, {
       transports: ['websocket'], reconnection: false,
       auth: { token: jwt.sign({ userId }, secret) },
@@ -112,9 +125,15 @@ export async function fixture(t, { players = 2 } = {}) {
     clients.push(client);
     await new Promise((resolve, reject) => { client.once('connect', resolve); client.once('connect_error', reject); });
     assert.equal((await client.timeout(2000).emitWithAck('session:join', {})).ok, true);
-  }
+    return client;
+  };
+  for (const userId of [11, 22].slice(0, players)) await connect(userId);
   const events = [];
   const call = (index, event, payload) => clients[index].timeout(2000).emitWithAck(event, payload);
-  return { redis, roomCode, clients, events, invites, results, call, tick };
+  return { redis, roomCode, clients, events, invites, results, call, tick, recover: () => handlers.recoverAfterRestart(),
+    // 같은 사용자가 새 소켓으로 다시 접속한다(clients[index]를 새 소켓으로 바꾼다).
+    // 같은 사용자의 두 번째 소켓(기존 소켓은 그대로 둔다).
+    extraSocket: index => connect([11, 22][index]),
+    reconnect: async index => { clients[index] = await connect([11, 22][index]); clients.pop(); return clients[index]; } };
 }
 

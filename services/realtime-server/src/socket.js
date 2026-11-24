@@ -9,6 +9,10 @@ import {
   registerGameSessionHandlers,
   resolveLobbyJoinForResume,
   cleanupGameSessionOnDisconnect,
+  maybeCleanupGame,
+  RESUMABLE_GAME_TYPES,
+  activeGameKey,
+  SESSION_CLEANUP_GRACE_MS,
 } from "./game-session.js";
 import { query } from "./db.js";
 import { redis } from "./redis.js";
@@ -72,6 +76,7 @@ import {
 } from "./fortress-engine.js";
 
 import { createAfkWatcher, afkGameTypeForEvent } from "./game-afk.js";
+import { recordPendingSettlement, clearPendingSettlement, retryPendingSettlements, scanKeys } from "./settle-pending.js";
 import { GAME_MODULES } from "./games/index.js";
 import { createSeriesStore } from "./games/series.js";
 import { REACTION_EMOJIS, createReactionLimiter } from "./games/reaction.js";
@@ -303,6 +308,10 @@ async function _getWinStreak(roomCode, winnerCode) {
 // preStreak: 이미 계산된 이전 연승 수 (saveGameResult와 race condition 방지를 위해 Promise.all 이전에 계산)
 async function settleAndEmitWallet(io, roomCode, winnerId, loserId, stake, gameRef, winnerNumericId = null, catchBonus = 0, loserNumericId = null, preStreak = 0) {
   if (!stake || stake <= 0) return { ok: true, skipped: true };
+  // 정산 전에 장부를 남기고 성공했을 때만 지운다. 실패하면 서버 시작/다음 판 시작 때 다시 시도한다.
+  await recordPendingSettlement(redis, {
+    roomCode, winnerId, loserId, stake, gameRef, winnerNumericId, catchBonus, loserNumericId, preStreak,
+  });
   try {
     let winnerBonusPct = 0;
     let totalCatchBonus = catchBonus;
@@ -323,6 +332,7 @@ async function settleAndEmitWallet(io, roomCode, winnerId, loserId, stake, gameR
     }
 
     const result = await transferGameReward(winnerId, loserId, stake, gameRef, { winnerBonusPct, catchBonus: totalCatchBonus, loserRefundPct });
+    await clearPendingSettlement(redis, gameRef);
     io.to(roomCode).emit("wallet:updated", {
       [winnerId]: result.winnerBalance,
       [loserId]: result.loserBalance,
@@ -332,6 +342,20 @@ async function settleAndEmitWallet(io, roomCode, winnerId, loserId, stake, gameR
     console.error("[wallet] settle error:", err.message);
     return { ok: false, reason: err.message };
   }
+}
+
+// 남은 pending 정산을 다시 시도한다(roomCode가 있으면 그 방만). 성공은 settleAndEmitWallet이 기록을 지운다.
+async function retryPendingForRoom(io, roomCode = null) {
+  const summary = await retryPendingSettlements(redis, async (rec) => {
+    const result = await settleAndEmitWallet(
+      io, rec.roomCode, rec.winnerId, rec.loserId, rec.stake, rec.gameRef,
+      rec.winnerNumericId ?? null, rec.catchBonus ?? 0, rec.loserNumericId ?? null, rec.preStreak ?? 0,
+    );
+    if (result.ok) io.to(rec.roomCode).emit("wallet:settle_recovered", { gameRef: rec.gameRef });
+    return result;
+  }, { roomCode });
+  if (summary.retried > 0) console.log(`[settle] pending retry: ${JSON.stringify(summary)}`);
+  return summary;
 }
 
 // 모든 소켓 핸들러의 동기/비동기 예외를 포착한다. 핸들러 하나의 DB 오류가
@@ -395,6 +419,8 @@ const GAME_MODULE_BY_LOBBY_TYPE = new Map(GAME_MODULES.flatMap((mod) => [
 // 로비 카운트다운(클라이언트 game_lobby_screen.dart 5초) + 화면 전환 여유.
 export const LOBBY_COUNTDOWN_MS = 5300;
 const PENDING_GAME_TTL_SEC = 120;
+// 끊긴 사용자의 로비 자리를 정리하기 전에 기다리는 시간(순간 끊김 흡수).
+export const LOBBY_DISCONNECT_GRACE_MS = 10_000;
 const RESTART_REQUEST_TTL_SEC = 30;
 
 // 로비 시작 시 서버가 저장한 판돈/게임ID를 소비한다. 없으면 무료 판(stake 0).
@@ -416,6 +442,14 @@ async function consumePendingGame(roomCode, gameType) {
     return { stake: 0, gameId: randomUUID(), fromLobby: false, options: normalizeLobbyOptions(gameType) };
   }
 }
+
+// `${prefix}${roomCode}${suffix}` 꼴 키에서 방 코드를 뽑는다(keyFn("*")로 모양을 알아낸다).
+const roomCodeFromKey = (keyFn, key) => {
+  const [prefix, suffix] = keyFn("*").split("*");
+  return key.startsWith(prefix) && key.endsWith(suffix) && key.length > prefix.length + suffix.length
+    ? key.slice(prefix.length, key.length - suffix.length)
+    : null;
+};
 
 const randomYutBgm = () => `yut${Math.floor(Math.random() * 3) + 1}.mp3`;
 
@@ -624,6 +658,75 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
     bombTimers.set(roomCode, handle);
   };
 
+  // 마블 선공 카운트다운: orderCountdownUntil 기준 서버 타이머. 재시작·재접속 뒤에도 다시 건다.
+  const marbleCountdownTimers = new Map(); // roomCode → { handle, gameId, until }
+  const clearMarbleCountdown = (roomCode) => {
+    const entry = marbleCountdownTimers.get(roomCode);
+    if (entry) timerApi.clearTimeout(entry.handle);
+    marbleCountdownTimers.delete(roomCode);
+  };
+  const finishMarbleCountdown = (roomCode, gameId) => withRoomLock(roomCode, async () => {
+    const latestText = await redis.get(marbleGameKey(roomCode));
+    if (!latestText) return;
+    const latestState = JSON.parse(latestText);
+    if (latestState.id !== gameId || latestState.phase !== "order_countdown") return;
+    latestState.phase = "throwing";
+    latestState.orderCountdownUntil = null;
+    await redis.set(marbleGameKey(roomCode), JSON.stringify(latestState), "EX", 7200);
+    emitMarbleState(io, roomCode, "game:marble:state", latestState, { orderReady: true });
+    // 서버가 상태를 바꿨으니 잠수 감시 시계를 지금부터 다시 센다.
+    await afkWatcher.refresh(roomCode, "marble");
+  });
+  const scheduleMarbleCountdown = (roomCode, state) => {
+    if (!state || state.phase !== "order_countdown" || state.winner) return;
+    const until = Number(state.orderCountdownUntil) || Date.now();
+    const existing = marbleCountdownTimers.get(roomCode);
+    if (existing && existing.gameId === state.id && existing.until === until) return;
+    clearMarbleCountdown(roomCode);
+    const handle = timerApi.setTimeout(() => {
+      if (marbleCountdownTimers.get(roomCode)?.handle === handle) marbleCountdownTimers.delete(roomCode);
+      void finishMarbleCountdown(roomCode, state.id)
+        .catch((err) => console.error(`marble order countdown error: ${err.message}`));
+    }, Math.max(0, until - Date.now()));
+    handle?.unref?.();
+    marbleCountdownTimers.set(roomCode, { handle, gameId: state.id, until });
+  };
+
+  // 가위바위보 disconnect 유예: 끊긴 사용자가 유예 안에 돌아오지 못했을 때만 판을 취소한다.
+  const rpsDisconnectKey = (roomCode, userId) => `rps-disconnect:${roomCode}:${userId}`;
+  const isRpsParticipantGame = (rpsGame, userId) => !rpsGame.gameWinner && rpsGame.players?.includes(userId);
+  const cancelRpsAfterDisconnect = async (roomCode, userId) => {
+    if (getPresence(io, roomCode).includes(userId)) return; // 그새 돌아왔다
+    await withRoomLock(roomCode, async () => {
+      const rpsRaw = await redis.get(rpsGameKey(roomCode));
+      if (!rpsRaw) return;
+      if (!isRpsParticipantGame(JSON.parse(rpsRaw), userId)) return;
+      await redis.del(rpsGameKey(roomCode));
+      io.to(roomCode).emit("game:rps:cancelled", { reason: "player_disconnected", by: userId });
+    });
+  };
+  const scheduleRpsDisconnectCancel = async (roomCode, userId) => {
+    const rpsRaw = await redis.get(rpsGameKey(roomCode));
+    if (!rpsRaw || !isRpsParticipantGame(JSON.parse(rpsRaw), userId)) return;
+    scheduleSessionCleanup(
+      rpsDisconnectKey(roomCode, userId),
+      () => cancelRpsAfterDisconnect(roomCode, userId),
+      SESSION_CLEANUP_GRACE_MS,
+    );
+  };
+
+  // 로비 disconnect 정리. 17개 게임 종류를 하나씩 GET하지 않고 MGET 한 번으로 존재하는 로비만 찾는다.
+  const lobbyDisconnectKey = (roomCode, userId) => `lobby-disconnect:${roomCode}:${userId}`;
+  const cleanupLobbiesAfterDisconnect = async (roomCode, userId) => {
+    if (getPresence(io, roomCode).includes(userId)) return; // 그새 돌아왔다
+    const values = await redis.mget(gameTypes.map((gameType) => gameLobbyKey(roomCode, gameType)));
+    for (const [index, value] of values.entries()) {
+      if (!value) continue;
+      await cleanupLobbyForUser(io, roomCode, gameTypes[index], userId).catch((err) =>
+        console.error(`lobby cleanup error: ${err.message}`));
+    }
+  };
+
   // 이어하기 게임: 마지막 뷰어가 나가도 유예 시간 동안은 상태를 지우지 않는다.
   const sessionCleanupTimers = new Map();
   const scheduleSessionCleanup = (key, run, delayMs) => {
@@ -765,7 +868,8 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       waitingOn: (s) => {
         if (s.winner || s.winReason === "timeout_draw") return null;
         if (s.phase === "roll_order") return notPicked(s.startRolls, s.playersOrder ?? []);
-        if (s.phase === "order_countdown") return null;
+        // 카운트다운 중에도 선공 차례인 사람을 기다리는 것으로 본다(타이머가 유실돼도 판이 영원히 멈추지 않게).
+        if (s.phase === "order_countdown") return s.currentTurn ?? null;
         if (s.pendingLandAction?.userId) return s.pendingLandAction.userId;
         return s.currentTurn ?? null;
       },
@@ -824,9 +928,63 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
   const afkWatcher = createAfkWatcher({ io, redis, timerApi, withRoomLock, adapters: afkAdapters });
   const allowReaction = createReactionLimiter();
 
+  // 서버 시작 직후 한 번 부른다: 재시작으로 끊긴 정산·타이머를 이어 붙인다.
+  const recoverAfterRestart = async () => {
+    const result = {};
+    // 재시작 직후에는 뷰어가 0명이다. 진행 중인 이어하기 판마다 정리 유예(150초)를 걸어 첫 접속자가
+    // 판을 "오래된 상태"로 오인해 정산 없이 지우지 않게 한다. 잠수 기권(90초)이 먼저 와서 정산한다.
+    try {
+      let graced = 0;
+      for (const gameType of RESUMABLE_GAME_TYPES) {
+        const keyFn = (roomCode) => activeGameKey(roomCode, gameType);
+        for (const key of await scanKeys(redis, keyFn("*"))) {
+          const roomCode = roomCodeFromKey(keyFn, key);
+          if (!roomCode) continue;
+          await maybeCleanupGame(io, redis, roomCode, gameType, sessionScheduler);
+          graced += 1;
+        }
+      }
+      result.cleanupGraceArmed = graced;
+    } catch (err) {
+      console.error(`[recover] cleanup grace failed: ${err.message}`);
+    }
+    // 진행 중인 판의 잠수 감시를 모두 다시 건다.
+    try {
+      let armed = 0;
+      for (const [gameType, adapter] of Object.entries(afkAdapters)) {
+        for (const key of await scanKeys(redis, adapter.key("*"))) {
+          const roomCode = roomCodeFromKey(adapter.key, key);
+          if (!roomCode) continue;
+          await afkWatcher.refresh(roomCode, gameType);
+          if (afkWatcher.has(roomCode, gameType)) armed += 1;
+        }
+      }
+      result.afkArmed = armed;
+    } catch (err) {
+      console.error(`[recover] afk re-arm failed: ${err.message}`);
+    }
+    try {
+      for (const key of await scanKeys(redis, marbleGameKey("*"))) {
+        const raw = await redis.get(key);
+        if (!raw) continue;
+        const roomCode = roomCodeFromKey(marbleGameKey, key);
+        if (roomCode) scheduleMarbleCountdown(roomCode, JSON.parse(raw));
+      }
+    } catch (err) {
+      console.error(`[recover] marble countdown failed: ${err.message}`);
+    }
+    try {
+      result.settlements = await retryPendingForRoom(io);
+    } catch (err) {
+      console.error(`[recover] settlement retry failed: ${err.message}`);
+    }
+    return result;
+  };
+
   io.httpServer?.once("close", () => {
     for (const roomCode of [...bombTimers.keys()]) clearBombTimer(roomCode);
     for (const key of [...sessionCleanupTimers.keys()]) cancelSessionCleanup(key);
+    for (const roomCode of [...marbleCountdownTimers.keys()]) clearMarbleCountdown(roomCode);
     for (const roomCode of [...tankTimers.keys()]) clearTankTimer(roomCode);
     afkWatcher.clearAll();
     for (const mod of GAME_MODULES) mod.dispose?.();
@@ -923,6 +1081,8 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       socket.data.profileEmoji = profileEmoji ?? "🙂";
       socket.data.nickname = nickname;
       await socket.join(roomCode);
+      cancelSessionCleanup(rpsDisconnectKey(roomCode, userId)); // 유예 중 돌아왔다
+      cancelSessionCleanup(lobbyDisconnectKey(roomCode, userId));
 
       const stateText = await redis.get(roomKey(roomCode));
       const state = stateText ? JSON.parse(stateText) : defaultState;
@@ -1225,6 +1385,8 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         ack({ ok: false, reason: startGate.reason });
         return;
       }
+      // 이전 판의 정산이 실패해 남아 있으면 새 판이 시작되기 전에 다시 정산한다.
+      await retryPendingForRoom(io, roomCode).catch((err) => console.error(`[settle] retry failed: ${err.message}`));
       const stakeForGame = STAKE_GAME_TYPES.has(gameType) ? (lobby.stake ?? 0) : 0;
       const gameId = randomUUID();
       // 생성 이벤트는 이 서버 기록에서만 판돈을 가져온다(클라이언트 payload 무시).
@@ -1314,6 +1476,8 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
           const game = JSON.parse(marbleGame);
           if (game.playersOrder && !game.winner) {
             activeGames.marble = serializeMarbleGame(game);
+            // 서버가 재시작됐다면 카운트다운 타이머가 사라졌으니 다시 건다.
+            scheduleMarbleCountdown(roomCode, game);
           }
         }
 
@@ -1354,6 +1518,14 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
             restored.push("tank");
           }
         }
+
+        // 재접속한 판의 잠수 감시를 다시 건다(재시작으로 타이머가 사라졌을 수 있다). 이미 걸려 있고
+        // 상태가 같으면 시계는 그대로 둔다.
+        const afkTypes = new Set(restored);
+        if (activeGames.marble) afkTypes.add("marble");
+        await Promise.all([...afkTypes].filter((type) => afkAdapters[type])
+          .map((type) => afkWatcher.refresh(roomCode, type).catch((err) =>
+            console.error(`[afk] restore refresh failed: ${err.message}`))));
 
         ack({ ok: true, activeGames, restored });
       } catch (err) {
@@ -1781,24 +1953,7 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         emitMarbleState(io, roomCode, "game:marble:state", gameState, { by: userId });
         ack({ ok: true, gameState: serializeMarbleGame(gameState) });
 
-        if (gameState.phase === "order_countdown") {
-          setTimeout(async () => {
-            try {
-              await withRoomLock(roomCode, async () => {
-                const latestText = await redis.get(marbleGameKey(roomCode));
-                if (!latestText) return;
-                const latestState = JSON.parse(latestText);
-                if (latestState.id !== gameState.id || latestState.phase !== "order_countdown") return;
-                latestState.phase = "throwing";
-                latestState.orderCountdownUntil = null;
-                await redis.set(marbleGameKey(roomCode), JSON.stringify(latestState), "EX", 7200);
-                emitMarbleState(io, roomCode, "game:marble:state", latestState, { orderReady: true });
-              });
-            } catch (err) {
-              console.error(`marble order countdown error: ${err.message}`);
-            }
-          }, 3000);
-        }
+        scheduleMarbleCountdown(roomCode, gameState);
       });
     });
 
@@ -2655,9 +2810,14 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         return;
       }
       emitPresence(io, roomCode);
-      for (const gameType of gameTypes) {
-        cleanupLobbyForUser(io, roomCode, gameType, socket.data.userId).catch((err) =>
-          console.error(`lobby cleanup error: ${err.message}`),
+      // 로비 정리: 같은 사용자의 다른 살아있는 소켓이 있으면 건너뛰고, 아니면 짧은 유예 뒤
+      // 다시 확인해서 그때도 없을 때만 정리한다(순간 끊김에 로비 자리를 잃지 않게).
+      const lobbyUserId = socket.data.userId;
+      if (lobbyUserId && !getPresence(io, roomCode).includes(lobbyUserId)) {
+        scheduleSessionCleanup(
+          lobbyDisconnectKey(roomCode, lobbyUserId),
+          () => cleanupLobbiesAfterDisconnect(roomCode, lobbyUserId),
+          LOBBY_DISCONNECT_GRACE_MS,
         );
       }
 
@@ -2666,18 +2826,14 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         console.error(`game session cleanup error: ${err.message}`),
       );
 
-      // 가위바위보: 끊긴 사용자의 다른 소켓이 없고, 그 사용자가 참가 중인 미완료 판이 있을 때만 취소한다.
+      // 가위바위보: 끊긴 사용자의 다른 소켓이 없고 그 사용자가 참가 중인 미완료 판이 있으면,
+      // 다른 게임과 같은 유예(150초) 뒤에도 돌아오지 않았을 때만 취소한다.
       const leftUserId = socket.data.userId;
-      if (!getPresence(io, roomCode).includes(leftUserId)) {
-        void withRoomLock(roomCode, async () => {
-          const rpsRaw = await redis.get(rpsGameKey(roomCode));
-          if (!rpsRaw) return;
-          const rpsGame = JSON.parse(rpsRaw);
-          if (rpsGame.gameWinner || !rpsGame.players?.includes(leftUserId)) return;
-          await redis.del(rpsGameKey(roomCode));
-          io.to(roomCode).emit("game:rps:cancelled", { reason: "player_disconnected", by: leftUserId });
-        }).catch((err) => console.error(`rps cancel error: ${err.message}`));
+      if (leftUserId && !getPresence(io, roomCode).includes(leftUserId)) {
+        scheduleRpsDisconnectCancel(roomCode, leftUserId).catch((err) =>
+          console.error(`rps disconnect schedule error: ${err.message}`));
       }
     });
   });
+  return { recoverAfterRestart };
 };

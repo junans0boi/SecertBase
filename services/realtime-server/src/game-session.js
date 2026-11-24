@@ -102,7 +102,7 @@ export const registerGameSessionHandlers = (socket, { io, redis, scheduler = nul
     if (!gameType) return ack({ ok: true });
     await socket.leave(viewerRoomKey(roomCode, gameType));
     if (socket.data.viewingGame === gameType) socket.data.viewingGame = undefined;
-    await _maybeCleanupGame(io, redis, roomCode, gameType, scheduler);
+    await maybeCleanupGame(io, redis, roomCode, gameType, scheduler);
     ack({ ok: true });
   });
 };
@@ -114,16 +114,16 @@ export const cleanupGameSessionOnDisconnect = async (socket, io, redis, schedule
   const roomCode = socket.data.roomCode;
   const gameType = socket.data.viewingGame;
   if (!roomCode || !gameType) return;
-  await _maybeCleanupGame(io, redis, roomCode, gameType, scheduler);
+  await maybeCleanupGame(io, redis, roomCode, gameType, scheduler);
 };
 
 // scheduler가 있으면 유예 후 다시 확인하고 지운다. 없으면(단위 테스트) 즉시 지운다.
-const _maybeCleanupGame = async (io, redis, roomCode, gameType, scheduler = null) => {
+export const maybeCleanupGame = async (io, redis, roomCode, gameType, scheduler = null) => {
   if (getViewerCount(io, roomCode, gameType) > 0) return;
   if (scheduler) {
     scheduler.schedule(
       cleanupKey(roomCode, gameType),
-      () => _maybeCleanupGame(io, redis, roomCode, gameType, null),
+      () => maybeCleanupGame(io, redis, roomCode, gameType, null),
       SESSION_CLEANUP_GRACE_MS,
     );
     return;

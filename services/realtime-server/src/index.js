@@ -33,6 +33,12 @@ startTodayLoopScheduler({ cron, queryFn: query, redis, notifier, businessDate })
 startReminderScheduler({ cron, queryFn: query, redis, notifier });
 startNotesScheduler({ cron, service: notesService });
 
+// 접속을 받기 전에 재시작 복구(정산 재시도·타이머·정리 유예)를 건다. 오래 걸려도 서버 시작은 막지 않는다.
+await Promise.race([
+  Promise.resolve(realtime.recover?.()).catch((err) => console.error('[recover] failed:', err?.message ?? err)),
+  new Promise((resolve) => setTimeout(resolve, 5000).unref()),
+]);
+
 realtime.httpServer.listen(config.PORT, () => {
   console.log(`Secret Base realtime server listening on :${config.PORT}`);
   console.log(`REST API available at http://localhost:${config.PORT}/api`);

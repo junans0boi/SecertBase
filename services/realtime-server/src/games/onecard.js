@@ -129,13 +129,22 @@ export async function finishUnoGame(kit, roomCode, state, reason, winner = state
   const gameId = state.gameId ?? `legacy-${roomCode}`;
   let series = state.series ?? null;
   try {
-    const [{ rows: winnerRows }, { rows: loserRows }] = await Promise.all([
-      query("SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1", [winner]),
-      query("SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1", [loser]),
-    ]);
+    // 아이템 보너스용 숫자 id 조회가 실패해도 판돈 이체는 코드로 하므로 멈추지 않는다.
+    let winnerNumericId;
+    let loserNumericId;
+    try {
+      const [{ rows: winnerRows }, { rows: loserRows }] = await Promise.all([
+        query("SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1", [winner]),
+        query("SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1", [loser]),
+      ]);
+      winnerNumericId = winnerRows[0]?.UserId;
+      loserNumericId = loserRows[0]?.UserId;
+    } catch (err) {
+      console.error(`[onecard] user lookup failed for ${roomCode}: ${err?.message ?? err}`);
+    }
     const preStreak = await kit.winStreak(roomCode, winner);
     // 정산 ref는 판 id로 고정되어 멱등하다.
-    const wallet = await kit.settleWallet(roomCode, winner, loser, stake, `uno:${gameId}`, winnerRows[0]?.UserId, 0, loserRows[0]?.UserId, preStreak);
+    const wallet = await kit.settleWallet(roomCode, winner, loser, stake, `uno:${gameId}`, winnerNumericId, 0, loserNumericId, preStreak);
     if (!wallet.ok) kit.io.to(roomCode).emit("wallet:settle_failed", { gameType: GAME_TYPE, reason: wallet.reason });
     await kit.recordGameOutcome(roomCode, { winner, players: state.players, gameType: GAME_TYPE, missionKey: "onecard", stake, gameId });
     series = await kit.series.record(roomCode, GAME_TYPE, state.players, winner);

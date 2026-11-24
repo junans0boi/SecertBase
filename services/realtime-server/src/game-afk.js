@@ -115,6 +115,8 @@ export function createAfkWatcher({ io, redis, timerApi, withRoomLock, adapters, 
 /** 소켓 이벤트 이름 → AFK 감시 대상 게임 종류 */
 export function afkGameTypeForEvent(event, payload) {
   if (event === "game:restart:respond") return payload?.gameType ?? null;
+  // 게임 화면에 (다시) 들어오면 감시를 건다. 재시작 뒤 첫 진입이 여기로 온다.
+  if (event === "game:session:enter") return typeof payload?.gameType === "string" ? payload.gameType : null;
   const match = /^game:([a-z]+):/.exec(event);
   return match ? match[1] : null;
 }
