@@ -202,9 +202,9 @@ void main() {
       await tester.pump();
       expect(opened.map((u) => u.toString()), [
         'https://steady2vivid.kro.kr/',
-        'https://secretbase.cloud/terms',
-        'https://secretbase.cloud/privacy',
-        'https://secretbase.cloud/delete-account',
+        'https://secretbase.cloud/terms.html',
+        'https://secretbase.cloud/privacy.html',
+        'https://secretbase.cloud/account-deletion.html',
       ]);
 
       expect(find.byType(DiagnosticsScreen), findsNothing);
