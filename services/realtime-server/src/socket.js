@@ -72,6 +72,7 @@ import {
 } from "./fortress-engine.js";
 
 import { createAfkWatcher, afkGameTypeForEvent } from "./game-afk.js";
+import { recordPendingSettlement, clearPendingSettlement, retryPendingSettlements, scanKeys } from "./settle-pending.js";
 import { GAME_MODULES } from "./games/index.js";
 import { createSeriesStore } from "./games/series.js";
 import { REACTION_EMOJIS, createReactionLimiter } from "./games/reaction.js";
@@ -303,6 +304,10 @@ async function _getWinStreak(roomCode, winnerCode) {
 // preStreak: 이미 계산된 이전 연승 수 (saveGameResult와 race condition 방지를 위해 Promise.all 이전에 계산)
 async function settleAndEmitWallet(io, roomCode, winnerId, loserId, stake, gameRef, winnerNumericId = null, catchBonus = 0, loserNumericId = null, preStreak = 0) {
   if (!stake || stake <= 0) return { ok: true, skipped: true };
+  // 정산 전에 장부를 남기고 성공했을 때만 지운다. 실패하면 서버 시작/다음 판 시작 때 다시 시도한다.
+  await recordPendingSettlement(redis, {
+    roomCode, winnerId, loserId, stake, gameRef, winnerNumericId, catchBonus, loserNumericId, preStreak,
+  });
   try {
     let winnerBonusPct = 0;
     let totalCatchBonus = catchBonus;
@@ -323,6 +328,7 @@ async function settleAndEmitWallet(io, roomCode, winnerId, loserId, stake, gameR
     }
 
     const result = await transferGameReward(winnerId, loserId, stake, gameRef, { winnerBonusPct, catchBonus: totalCatchBonus, loserRefundPct });
+    await clearPendingSettlement(redis, gameRef);
     io.to(roomCode).emit("wallet:updated", {
       [winnerId]: result.winnerBalance,
       [loserId]: result.loserBalance,
@@ -332,6 +338,20 @@ async function settleAndEmitWallet(io, roomCode, winnerId, loserId, stake, gameR
     console.error("[wallet] settle error:", err.message);
     return { ok: false, reason: err.message };
   }
+}
+
+// 남은 pending 정산을 다시 시도한다(roomCode가 있으면 그 방만). 성공은 settleAndEmitWallet이 기록을 지운다.
+async function retryPendingForRoom(io, roomCode = null) {
+  const summary = await retryPendingSettlements(redis, async (rec) => {
+    const result = await settleAndEmitWallet(
+      io, rec.roomCode, rec.winnerId, rec.loserId, rec.stake, rec.gameRef,
+      rec.winnerNumericId ?? null, rec.catchBonus ?? 0, rec.loserNumericId ?? null, rec.preStreak ?? 0,
+    );
+    if (result.ok) io.to(rec.roomCode).emit("wallet:settle_recovered", { gameRef: rec.gameRef });
+    return result;
+  }, { roomCode });
+  if (summary.retried > 0) console.log(`[settle] pending retry: ${JSON.stringify(summary)}`);
+  return summary;
 }
 
 // 모든 소켓 핸들러의 동기/비동기 예외를 포착한다. 핸들러 하나의 DB 오류가
@@ -824,6 +844,17 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
   const afkWatcher = createAfkWatcher({ io, redis, timerApi, withRoomLock, adapters: afkAdapters });
   const allowReaction = createReactionLimiter();
 
+  // 서버 시작 직후 한 번 부른다: 재시작으로 끊긴 정산·타이머를 이어 붙인다.
+  const recoverAfterRestart = async () => {
+    const result = {};
+    try {
+      result.settlements = await retryPendingForRoom(io);
+    } catch (err) {
+      console.error(`[recover] settlement retry failed: ${err.message}`);
+    }
+    return result;
+  };
+
   io.httpServer?.once("close", () => {
     for (const roomCode of [...bombTimers.keys()]) clearBombTimer(roomCode);
     for (const key of [...sessionCleanupTimers.keys()]) cancelSessionCleanup(key);
@@ -1225,6 +1256,8 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         ack({ ok: false, reason: startGate.reason });
         return;
       }
+      // 이전 판의 정산이 실패해 남아 있으면 새 판이 시작되기 전에 다시 정산한다.
+      await retryPendingForRoom(io, roomCode).catch((err) => console.error(`[settle] retry failed: ${err.message}`));
       const stakeForGame = STAKE_GAME_TYPES.has(gameType) ? (lobby.stake ?? 0) : 0;
       const gameId = randomUUID();
       // 생성 이벤트는 이 서버 기록에서만 판돈을 가져온다(클라이언트 payload 무시).
@@ -2680,4 +2713,5 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       }
     });
   });
+  return { recoverAfterRestart };
 };

@@ -36,4 +36,5 @@ startNotesScheduler({ cron, service: notesService });
 realtime.httpServer.listen(config.PORT, () => {
   console.log(`Secret Base realtime server listening on :${config.PORT}`);
   console.log(`REST API available at http://localhost:${config.PORT}/api`);
+  void Promise.resolve(realtime.recover?.()).catch((err) => console.error('[recover] failed:', err?.message ?? err));
 });

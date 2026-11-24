@@ -28,12 +28,14 @@ export function createRealtimeServer({
   });
 
   application.locals.io = io;
-  registerSocketHandlers(io);
+  const realtimeHandlers = registerSocketHandlers(io);
 
   return {
     app: application,
     httpServer,
     io,
+    // 서버 시작 직후 한 번: 재시작으로 끊긴 정산·타이머를 이어 붙인다.
+    recover: () => realtimeHandlers?.recoverAfterRestart?.(),
     async close() {
       await new Promise((resolve) => io.close(() => resolve()));
       if (httpServer.listening) {

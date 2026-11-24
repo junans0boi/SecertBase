@@ -45,6 +45,17 @@ export class MemoryRedis {
     return 'OK';
   }
   async del(key) { return Number(this.values.delete(key)); }
+  sets = new Map();
+  async sadd(key, ...members) { const s = this.sets.get(key) ?? new Set(); members.forEach(m => s.add(m)); this.sets.set(key, s); return members.length; }
+  async srem(key, ...members) { const s = this.sets.get(key); if (!s) return 0; members.forEach(m => s.delete(m)); return members.length; }
+  async smembers(key) { return [...(this.sets.get(key) ?? [])]; }
+  // 단일 페이지로 끝나는 SCAN(글롭 * 만 지원).
+  async scan(_cursor, _match, pattern) {
+    const re = new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
+    const keys = [];
+    for (const key of [...this.values.keys()]) if (await this.get(key) !== null && re.test(key)) keys.push(key);
+    return ['0', keys];
+  }
 }
 
 export const flush = async () => { for (let i = 0; i < 10; i++) await new Promise(setImmediate); };
@@ -78,7 +89,7 @@ export async function fixture(t, { players = 2 } = {}) {
   // Advance only the game's timer boundary. Socket.IO keeps real timers so its
   // transport close callbacks cannot be cancelled by a global clock reset.
   const pendingTimers = new Set();
-  registerSocketHandlers(io, { timerApi: {
+  const handlers = registerSocketHandlers(io, { timerApi: {
     setTimeout(fn, delay) {
       const handle = { fn, deadline: Date.now() + delay, unref() {} };
       pendingTimers.add(handle);
@@ -115,6 +126,6 @@ export async function fixture(t, { players = 2 } = {}) {
   }
   const events = [];
   const call = (index, event, payload) => clients[index].timeout(2000).emitWithAck(event, payload);
-  return { redis, roomCode, clients, events, invites, results, call, tick };
+  return { redis, roomCode, clients, events, invites, results, call, tick, recover: () => handlers.recoverAfterRestart() };
 }
 
