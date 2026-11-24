@@ -18,6 +18,7 @@ export const MAX_FUEL = 30;      // 기본 연료 (전차별 maxFuel이 우선)
 export const MAX_TURNS = 15;     // 하위호환용: 각자 15턴 = 30턴에서 판정
 export const GRAVITY = 9.8;
 export const TURN_TIME_MS = 30_000;
+export const SELECT_TIME_MS = 60_000; // 전차 선택 마감
 export const MAX_TIMEOUTS = 3;
 export const SUDDEN_DEATH_TURN = 20;          // 전체 턴 수(양쪽 합) 기준
 export const FINAL_TURN = MAX_TURNS * 2;      // 30턴이면 판정
@@ -282,6 +283,7 @@ export function createFortressState(p1Id, p2Id, opts = {}) {
     seed,
     wind: 0,
     turnDeadline: null,
+    selectDeadline: null, // select 단계 마감(서버가 판을 만들 때 정한다)
     timeouts: [0, 0],
     crates: [],
     crateSeq: 0,
@@ -341,17 +343,37 @@ export function selectTankClass(state, playerId, classId) {
 
   const next = deepClone(state);
   next.players[idx].tankClass = classId;
-  if (next.players.every((p) => p.tankClass)) {
-    for (const p of next.players) {
-      const c = TANK_CLASSES[p.tankClass];
-      p.hp = c.hp;
-      p.maxHp = c.hp;
-      p.fuel = c.fuel;
-      p.maxFuel = c.fuel;
-      p.ammo[c.special] = c.specialCount;
-    }
-    next.phase = 'aiming';
+  startBattleIfReady(next);
+  return { ok: true, state: next };
+}
+
+/** 두 사람이 모두 골랐으면 전차 능력치를 적용하고 aiming으로 전환한다. */
+function startBattleIfReady(next) {
+  if (!next.players.every((p) => p.tankClass)) return;
+  for (const p of next.players) {
+    const c = TANK_CLASSES[p.tankClass];
+    p.hp = c.hp;
+    p.maxHp = c.hp;
+    p.fuel = c.fuel;
+    p.maxFuel = c.fuel;
+    p.ammo[c.special] = c.specialCount;
   }
+  next.phase = 'aiming';
+  next.selectDeadline = null;
+}
+
+/**
+ * 선택 마감: 아직 고르지 않은 사람에게 전차를 무작위로 배정하고 전투를 시작한다.
+ * 이탈한 사람이 있어도 상대가 영구 대기하지 않으며, 이후는 기존 턴 시간 초과(연속 3회 기권)가 맡는다.
+ */
+export function autoSelectTankClasses(state, opts = {}) {
+  if (state.phase !== 'select') return { ok: false, error: 'wrong phase' };
+  const random = opts.random ?? Math.random;
+  const next = deepClone(state);
+  for (const p of next.players) {
+    if (!p.tankClass) p.tankClass = TANK_CLASS_IDS[Math.floor(random() * TANK_CLASS_IDS.length)];
+  }
+  startBattleIfReady(next);
   return { ok: true, state: next };
 }
 

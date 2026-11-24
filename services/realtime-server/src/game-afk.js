@@ -79,8 +79,16 @@ export function createAfkWatcher({ io, redis, timerApi, withRoomLock, adapters, 
           return;
         }
         const winner = adapter.playersOf(current.state).find((p) => p !== waitingOn) ?? null;
+        // 서버 상태를 먼저 확정하고 나서 알린다. forfeit이 실패하면 화면에는 아무것도 나가지 않고
+        // 같은 상태로 감시를 다시 건다(화면과 서버 상태가 어긋나지 않게).
+        try {
+          await adapter.forfeit(roomCode, current.state, waitingOn, winner);
+        } catch (err) {
+          logger.error(`[afk] forfeit failed: ${err.message}`);
+          schedule(roomCode, gameType, waitingOn, marker);
+          return;
+        }
         io.to(roomCode).emit("game:afk:forfeit", { gameType, loser: waitingOn, winner });
-        await adapter.forfeit(roomCode, current.state, waitingOn, winner);
       }).catch((err) => logger.error(`[afk] forfeit failed: ${err.message}`));
     }, TURN_ACTION_MS);
     entry.end.unref?.();

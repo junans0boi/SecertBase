@@ -67,12 +67,14 @@ import {
   selectWeapon,
   fireTank,
   selectTankClass,
+  autoSelectTankClasses,
   timeoutTurn as timeoutTankTurn,
   viewFor as tankViewFor,
   battleSummary as tankBattleSummary,
   TANK_CLASS_IDS,
   WEAPON_IDS as TANK_WEAPON_IDS,
   TURN_TIME_MS as TANK_TURN_TIME_MS,
+  SELECT_TIME_MS as TANK_SELECT_TIME_MS,
 } from "./fortress-engine.js";
 
 import { createAfkWatcher, afkGameTypeForEvent } from "./game-afk.js";
@@ -398,6 +400,10 @@ const withLobbyLock = (key, fn) => {
 
 const roomKey = (roomCode) => `room:${roomCode}:state`;
 const bombGameKey = (roomCode) => `bomb:${roomCode}:game`;
+// 폭발로 판 키가 지워져도 재대결이 제한 시간을 이어받게 직전 판의 설정만 남긴다.
+const marbleLastKey = (roomCode) => `marble:${roomCode}:last`;
+const bombLastKey = (roomCode) => `bomb:${roomCode}:last`;
+const BOMB_LAST_TTL_SEC = 3600;
 const gameLobbyKey = (roomCode, gameType) => `lobby:${roomCode}:${gameType}`;
 const rpsGameKey = (roomCode) => `rps:${roomCode}:game`;
 const marbleGameKey = (roomCode) => `marble:${roomCode}:game`;
@@ -635,6 +641,7 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
     const loser = gameState.currentPlayer;
     const winner = gameState.players.find((p) => p !== loser);
     clearBombTimer(roomCode);
+    await redis.set(bombLastKey(roomCode), JSON.stringify({ duration: gameState.duration }), "EX", BOMB_LAST_TTL_SEC);
     await redis.del(bombGameKey(roomCode));
     io.to(roomCode).emit("game:bomb:exploded", {
       loser,
@@ -796,8 +803,34 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       state: tankViewFor(state, null),
     });
   };
+  // select 단계 마감: 고르지 않은 사람에게 전차를 배정하고 전투를 시작한다. 이탈한 사람은 이후
+  // 기존 턴 시간 초과(연속 3회 기권)로 정리되므로 상대가 영구 대기하지 않는다.
+  const scheduleTankSelectTimer = (roomCode, state) => {
+    const marker = { gameId: state.gameId };
+    const handle = timerApi.setTimeout(() => {
+      tankTimers.delete(roomCode);
+      void withRoomLock(roomCode, async () => {
+        const raw = await redis.get(tankGameKey(roomCode));
+        if (!raw) return;
+        const current = JSON.parse(raw);
+        if (current.gameId !== marker.gameId || current.phase !== "select") return;
+        const result = autoSelectTankClasses(current);
+        if (!result.ok) return;
+        result.state.turnDeadline = Date.now() + TANK_TURN_TIME_MS;
+        await saveTank(roomCode, result.state);
+        await emitTankState(roomCode, "game:tank:updated", result.state);
+        scheduleTankTimer(roomCode, result.state);
+      }).catch((err) => console.error("[tank] select timer failed:", err.message));
+    }, Math.max(0, state.selectDeadline - Date.now()));
+    handle.unref?.();
+    tankTimers.set(roomCode, handle);
+  };
   const scheduleTankTimer = (roomCode, state) => {
     clearTankTimer(roomCode);
+    if (state.phase === "select" && state.selectDeadline) {
+      scheduleTankSelectTimer(roomCode, state);
+      return;
+    }
     if (state.phase !== "aiming" || !state.turnDeadline) return;
     const marker = { gameId: state.gameId, turnNumber: state.turnNumber, turn: state.turn };
     const handle = timerApi.setTimeout(() => {
@@ -840,12 +873,18 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       series: previous.series ?? { [p1]: 0, [p2]: 0 },
     });
     clearTankTimer(roomCode);
+    state.selectDeadline = Date.now() + TANK_SELECT_TIME_MS;
     await saveTank(roomCode, state);
     await emitTankState(roomCode, "game:tank:started", state);
+    scheduleTankTimer(roomCode, state);
   };
   // 재접속 시 진행 중인 탱크전의 턴 타이머가 없으면(서버 재시작 등) 다시 예약한다.
   const ensureTankTimer = (roomCode, state) => {
-    if (state?.phase === "aiming" && !tankTimers.has(roomCode)) scheduleTankTimer(roomCode, state);
+    if ((state?.phase === "aiming" || state?.phase === "select") && !tankTimers.has(roomCode)) {
+      // 재시작 전에 만들어진 판은 마감이 없을 수 있다: 지금부터 센다.
+      if (state.phase === "select" && !state.selectDeadline) state.selectDeadline = Date.now() + TANK_SELECT_TIME_MS;
+      scheduleTankTimer(roomCode, state);
+    }
   };
 
   // ── 턴제 게임 공통 잠수(AFK) 기권패 ──────────────────────────────────────────
@@ -928,6 +967,27 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
   const afkWatcher = createAfkWatcher({ io, redis, timerApi, withRoomLock, adapters: afkAdapters });
   const allowReaction = createReactionLimiter();
 
+  // 마블 판 생성(신규·재시작 공용). 캐릭터는 참가자·허용 목록으로 걸러 신뢰하지 않는다.
+  const startMarbleGame = async (roomCode, player1, player2, rawCharacters) => {
+    const characters = Object.fromEntries(
+      Object.entries(rawCharacters && typeof rawCharacters === "object" ? rawCharacters : {})
+        .filter(([player, character]) => [player1, player2].includes(player) && marbleCharacterIds.includes(character)),
+    );
+    const gameState = createMarbleGameState(player1, player2, { characters });
+    const { rows: p1Rows } = await query('SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1', [player1]);
+    const { rows: p2Rows } = await query('SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1', [player2]);
+    const [p1Info, p2Info] = await Promise.all([
+      p1Rows[0]?.UserId ? getEquippedItemsInfo(p1Rows[0].UserId) : Promise.resolve({}),
+      p2Rows[0]?.UserId ? getEquippedItemsInfo(p2Rows[0].UserId) : Promise.resolve({}),
+    ]);
+    gameState.equippedItems = { [player1]: p1Info, [player2]: p2Info };
+    await redis.set(marbleGameKey(roomCode), JSON.stringify(gameState), "EX", 7200);
+  // 판 키는 종료 때 지워지므로 재대결이 이어받을 캐릭터 선택을 따로 남긴다.
+  await redis.set(marbleLastKey(roomCode), JSON.stringify({ characters }), "EX", 7200);
+    emitMarbleState(io, roomCode, "game:marble:state", gameState);
+    return gameState;
+  };
+
   // 서버 시작 직후 한 번 부른다: 재시작으로 끊긴 정산·타이머를 이어 붙인다.
   const recoverAfterRestart = async () => {
     const result = {};
@@ -974,6 +1034,26 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       console.error(`[recover] marble countdown failed: ${err.message}`);
     }
     try {
+      for (const key of await scanKeys(redis, bombGameKey("*"))) {
+        const raw = await redis.get(key);
+        if (!raw) continue;
+        const roomCode = roomCodeFromKey(bombGameKey, key);
+        if (roomCode) scheduleBombExplosion(roomCode, JSON.parse(raw));
+      }
+    } catch (err) {
+      console.error(`[recover] bomb timer failed: ${err.message}`);
+    }
+    try {
+      for (const key of await scanKeys(redis, tankGameKey("*"))) {
+        const raw = await redis.get(key);
+        if (!raw) continue;
+        const roomCode = roomCodeFromKey(tankGameKey, key);
+        if (roomCode) ensureTankTimer(roomCode, JSON.parse(raw));
+      }
+    } catch (err) {
+      console.error(`[recover] tank timer failed: ${err.message}`);
+    }
+    try {
       result.settlements = await retryPendingForRoom(io);
     } catch (err) {
       console.error(`[recover] settlement retry failed: ${err.message}`);
@@ -1012,13 +1092,13 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         return restarted;
       }
     } else if (gameType === "marble") {
-      const previousText = await redis.get(marbleGameKey(roomCode));
+      const previousText = (await redis.get(marbleGameKey(roomCode))) ?? (await redis.get(marbleLastKey(roomCode)));
       const previous = previousText ? JSON.parse(previousText) : {};
       await startMarbleGame(roomCode, p1, p2, previous.characters ?? {});
     } else if (gameType === "tank") {
       await restartTankGame(roomCode, p1, p2);
     } else if (gameType === "bomb") {
-      const previousBombText = await redis.get(bombGameKey(roomCode));
+      const previousBombText = (await redis.get(bombGameKey(roomCode))) ?? (await redis.get(bombLastKey(roomCode)));
       const previousBombDuration = previousBombText ? Math.round((JSON.parse(previousBombText).duration ?? 30000) / 1000) : 30;
       const gameState = createBombGameState(orderedPlayers, previousBombDuration);
       await redis.set(bombGameKey(roomCode), JSON.stringify(gameState), "EX", 300);
@@ -1309,35 +1389,37 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
 
       const { gameType, character } = parsed.data;
       const key = gameLobbyKey(roomCode, gameType);
-      const lobbyText = await redis.get(key);
-      if (!lobbyText) {
-        ack({ ok: false, reason: "lobby_not_found" });
-        return;
-      }
+      await withLobbyLock(key, async () => {
+        const lobbyText = await redis.get(key);
+        if (!lobbyText) {
+          ack({ ok: false, reason: "lobby_not_found" });
+          return;
+        }
 
-      const lobby = normalizeLobby(JSON.parse(lobbyText), getPresence(io, roomCode));
-      if (!lobby.players.includes(userId)) {
-        ack({ ok: false, reason: "not_in_lobby" });
-        return;
-      }
+        const lobby = normalizeLobby(JSON.parse(lobbyText), getPresence(io, roomCode));
+        if (!lobby.players.includes(userId)) {
+          ack({ ok: false, reason: "not_in_lobby" });
+          return;
+        }
 
-      const takenBy = Object.entries(lobby.characterSelections).find(
-        ([player, selected]) => player !== userId && selected === character,
-      )?.[0];
-      if (takenBy) {
-        ack({ ok: false, reason: "character_taken", takenBy });
-        return;
-      }
+        const takenBy = Object.entries(lobby.characterSelections).find(
+          ([player, selected]) => player !== userId && selected === character,
+        )?.[0];
+        if (takenBy) {
+          ack({ ok: false, reason: "character_taken", takenBy });
+          return;
+        }
 
-      lobby.characterSelections = {
-        ...lobby.characterSelections,
-        [userId]: character,
-      };
-      lobby.updatedAt = Date.now();
+        lobby.characterSelections = {
+          ...lobby.characterSelections,
+          [userId]: character,
+        };
+        lobby.updatedAt = Date.now();
 
-      await redis.set(key, JSON.stringify(lobby), "EX", 1800);
-      emitLobby(io, roomCode, lobby);
-      ack({ ok: true, lobby: { ...lobby, profileEmojis: getPresenceProfiles(io, roomCode), nicknames: getPresenceNicknames(io, roomCode) } });
+        await redis.set(key, JSON.stringify(lobby), "EX", 1800);
+        emitLobby(io, roomCode, lobby);
+        ack({ ok: true, lobby: { ...lobby, profileEmojis: getPresenceProfiles(io, roomCode), nicknames: getPresenceNicknames(io, roomCode) } });
+      });
     });
 
     socket.on("game:lobby:start", async (payload, ackRaw) => {
@@ -1357,82 +1439,84 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
 
       const { gameType } = parsed.data;
       const key = gameLobbyKey(roomCode, gameType);
-      const lobbyText = await redis.get(key);
-      if (!lobbyText) {
-        ack({ ok: false, reason: "lobby_not_found" });
-        return;
-      }
+      await withLobbyLock(key, async () => {
+        const lobbyText = await redis.get(key);
+        if (!lobbyText) {
+          ack({ ok: false, reason: "lobby_not_found" });
+          return;
+        }
 
-      const lobby = normalizeLobby(JSON.parse(lobbyText), getPresence(io, roomCode));
-      if (lobby.host !== userId) {
-        ack({ ok: false, reason: "not_host" });
-        return;
-      }
-      if (lobby.players.length < 2) {
-        ack({ ok: false, reason: "need_two_players" });
-        return;
-      }
-      if (gameType === 'gostop' && !GOSTOP_STAKES.has(lobby.stake ?? 0)) {
-        ack({ ok: false, reason: "invalid_stake" });
-        return;
-      }
-      if (lobbyNeedsReady(lobby) && !lobbyAllReady(lobby)) {
-        ack({ ok: false, reason: "partner_not_ready" });
-        return;
-      }
-      const startGate = await GAME_MODULE_BY_LOBBY_TYPE.get(gameType)?.checkLobbyStart?.(lobby, kit);
-      if (startGate && startGate.ok === false) {
-        ack({ ok: false, reason: startGate.reason });
-        return;
-      }
-      // 이전 판의 정산이 실패해 남아 있으면 새 판이 시작되기 전에 다시 정산한다.
-      await retryPendingForRoom(io, roomCode).catch((err) => console.error(`[settle] retry failed: ${err.message}`));
-      const stakeForGame = STAKE_GAME_TYPES.has(gameType) ? (lobby.stake ?? 0) : 0;
-      const gameId = randomUUID();
-      // 생성 이벤트는 이 서버 기록에서만 판돈을 가져온다(클라이언트 payload 무시).
-      await redis.set(
-        pendingGameKey(roomCode, stakeFamily(gameType)),
-        JSON.stringify({ gameId, gameType, stake: stakeForGame, options: lobby.options, host: lobby.host, players: lobby.players, createdAt: Date.now() }),
-        "EX",
-        PENDING_GAME_TTL_SEC,
-      );
-      const metadata = gameType === "yut"
-        ? {
-            yutBgm: randomYutBgm(),
-            stake: stakeForGame,
-            gameId,
-            options: lobby.options,
-          }
-        : { stake: stakeForGame, gameId, options: lobby.options };
-      // 게임 2.0 모듈은 서버가 로비 시작과 함께 판을 만든다(게임 화면에는 시작 버튼이 없다).
-      const lobbyModule = GAME_MODULE_BY_LOBBY_TYPE.get(gameType);
-      if (lobbyModule?.startFromLobby) metadata.serverStart = true;
-      await redis.del(key);
-      io.to(roomCode).emit("game:lobby:started", {
-        gameType,
-        host: lobby.host,
-        players: lobby.players,
-        profileEmojis: getPresenceProfiles(io, roomCode),
-        nicknames: getPresenceNicknames(io, roomCode),
-        metadata,
-        at: Date.now(),
-      });
-      if (lobbyModule?.startFromLobby) {
-        await redis.del(pendingGameKey(roomCode, stakeFamily(gameType)));
-        const ordered = await getOrderedPlayers(roomCode, lobby.players);
-        await lobbyModule.startFromLobby(roomCode, kit, {
-          players: ordered.length === lobby.players.length ? ordered : lobby.players,
-          options: lobby.options,
-          gameId,
-          stake: stakeForGame,
+        const lobby = normalizeLobby(JSON.parse(lobbyText), getPresence(io, roomCode));
+        if (lobby.host !== userId) {
+          ack({ ok: false, reason: "not_host" });
+          return;
+        }
+        if (lobby.players.length < 2) {
+          ack({ ok: false, reason: "need_two_players" });
+          return;
+        }
+        if (gameType === 'gostop' && !GOSTOP_STAKES.has(lobby.stake ?? 0)) {
+          ack({ ok: false, reason: "invalid_stake" });
+          return;
+        }
+        if (lobbyNeedsReady(lobby) && !lobbyAllReady(lobby)) {
+          ack({ ok: false, reason: "partner_not_ready" });
+          return;
+        }
+        const startGate = await GAME_MODULE_BY_LOBBY_TYPE.get(gameType)?.checkLobbyStart?.(lobby, kit);
+        if (startGate && startGate.ok === false) {
+          ack({ ok: false, reason: startGate.reason });
+          return;
+        }
+        // 이전 판의 정산이 실패해 남아 있으면 새 판이 시작되기 전에 다시 정산한다.
+        await retryPendingForRoom(io, roomCode).catch((err) => console.error(`[settle] retry failed: ${err.message}`));
+        const stakeForGame = STAKE_GAME_TYPES.has(gameType) ? (lobby.stake ?? 0) : 0;
+        const gameId = randomUUID();
+        // 생성 이벤트는 이 서버 기록에서만 판돈을 가져온다(클라이언트 payload 무시).
+        await redis.set(
+          pendingGameKey(roomCode, stakeFamily(gameType)),
+          JSON.stringify({ gameId, gameType, stake: stakeForGame, options: lobby.options, host: lobby.host, players: lobby.players, createdAt: Date.now() }),
+          "EX",
+          PENDING_GAME_TTL_SEC,
+        );
+        const metadata = gameType === "yut"
+          ? {
+              yutBgm: randomYutBgm(),
+              stake: stakeForGame,
+              gameId,
+              options: lobby.options,
+            }
+          : { stake: stakeForGame, gameId, options: lobby.options };
+        // 게임 2.0 모듈은 서버가 로비 시작과 함께 판을 만든다(게임 화면에는 시작 버튼이 없다).
+        const lobbyModule = GAME_MODULE_BY_LOBBY_TYPE.get(gameType);
+        if (lobbyModule?.startFromLobby) metadata.serverStart = true;
+        await redis.del(key);
+        io.to(roomCode).emit("game:lobby:started", {
+          gameType,
           host: lobby.host,
-          lobbyType: gameType,
-          startsAt: Date.now() + LOBBY_COUNTDOWN_MS,
-          characterSelections: lobby.characterSelections,
+          players: lobby.players,
+          profileEmojis: getPresenceProfiles(io, roomCode),
+          nicknames: getPresenceNicknames(io, roomCode),
           metadata,
+          at: Date.now(),
         });
-      }
-      ack({ ok: true });
+        if (lobbyModule?.startFromLobby) {
+          await redis.del(pendingGameKey(roomCode, stakeFamily(gameType)));
+          const ordered = await getOrderedPlayers(roomCode, lobby.players);
+          await lobbyModule.startFromLobby(roomCode, kit, {
+            players: ordered.length === lobby.players.length ? ordered : lobby.players,
+            options: lobby.options,
+            gameId,
+            stake: stakeForGame,
+            host: lobby.host,
+            lobbyType: gameType,
+            startsAt: Date.now() + LOBBY_COUNTDOWN_MS,
+            characterSelections: lobby.characterSelections,
+            metadata,
+          });
+        }
+        ack({ ok: true });
+      });
     });
 
     // 재접속 시 게임 세션 복원
@@ -1458,6 +1542,8 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         
         if (bombGame) {
           const game = JSON.parse(bombGame);
+          // 서버가 재시작됐다면 폭발 타이머가 사라졌으니 다시 건다(같은 마감이라 중복해도 안전하다).
+          scheduleBombExplosion(roomCode, game);
           const elapsed = Math.floor((Date.now() - game.startTime) / 1000);
           const remaining = Math.max(0, Math.round(game.duration / 1000) - elapsed);
 
@@ -1864,25 +1950,6 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
     });
 
     // ─── 마블 게임 핸들러 ────────────────────────────────────────────────────────
-
-    // 마블 판 생성(신규·재시작 공용). 캐릭터는 참가자·허용 목록으로 걸러 신뢰하지 않는다.
-    const startMarbleGame = async (roomCode, player1, player2, rawCharacters) => {
-      const characters = Object.fromEntries(
-        Object.entries(rawCharacters && typeof rawCharacters === "object" ? rawCharacters : {})
-          .filter(([player, character]) => [player1, player2].includes(player) && marbleCharacterIds.includes(character)),
-      );
-      const gameState = createMarbleGameState(player1, player2, { characters });
-      const { rows: p1Rows } = await query('SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1', [player1]);
-      const { rows: p2Rows } = await query('SELECT UserId FROM Users WHERE UserCode = ? LIMIT 1', [player2]);
-      const [p1Info, p2Info] = await Promise.all([
-        p1Rows[0]?.UserId ? getEquippedItemsInfo(p1Rows[0].UserId) : Promise.resolve({}),
-        p2Rows[0]?.UserId ? getEquippedItemsInfo(p2Rows[0].UserId) : Promise.resolve({}),
-      ]);
-      gameState.equippedItems = { [player1]: p1Info, [player2]: p2Info };
-      await redis.set(marbleGameKey(roomCode), JSON.stringify(gameState), "EX", 7200);
-      emitMarbleState(io, roomCode, "game:marble:state", gameState);
-      return gameState;
-    };
 
     socket.on("game:marble:new", async (payload, ackRaw) => {
       const ack = normalizeAck(ackRaw);
@@ -2676,6 +2743,7 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       if (existing && existing.phase !== "result") {
         // 진행 중인 판: 거절하지 않고 요청자에게 이어서 보여준다.
         socket.emit("game:tank:started", tankViewFor(existing, userId));
+        ensureTankTimer(roomCode, existing);
         return ack({ ok: true, resumed: true });
       }
 
@@ -2683,8 +2751,10 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       // 판돈은 로비에서 합의된 서버 기록만 사용한다(payload의 stake 무시).
       const pending = await consumePendingGame(roomCode, "tank");
       const state = createFortressState(p1, p2, { stake: pending.stake, gameId: pending.gameId });
+      state.selectDeadline = Date.now() + TANK_SELECT_TIME_MS;
       await saveTank(roomCode, state);
       await emitTankState(roomCode, "game:tank:started", state);
+      scheduleTankTimer(roomCode, state);
       ack({ ok: true });
       });
     });

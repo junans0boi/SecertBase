@@ -6,6 +6,7 @@ import {
   raiseMound,
   selectTankClass,
   timeoutTurn,
+  autoSelectTankClasses,
   viewFor,
   battleSummary,
   TANK_CLASSES,
@@ -472,3 +473,29 @@ describe('WEAPONS table', () => {
 
 // keep unused imports referenced for lint parity
 void aimTank; void selectWeapon; void isSolid;
+
+// ── 전차 선택 마감 ────────────────────────────────────────────────────────────
+describe('autoSelectTankClasses (select 단계 마감)', () => {
+  it('고르지 않은 쪽에만 전차를 배정하고 aiming으로 넘어간다', () => {
+    const s0 = createFortressState('A', 'B', { seed: 0.5 });
+    const picked = selectTankClass(s0, 'A', 'turtle').state;
+    const r = autoSelectTankClasses(picked, { random: () => 0 });
+    assert.equal(r.ok, true);
+    assert.equal(r.state.players[0].tankClass, 'turtle');
+    assert.ok(r.state.players[1].tankClass);
+    assert.equal(r.state.phase, 'aiming');
+    assert.equal(r.state.players[1].hp, TANK_CLASSES[r.state.players[1].tankClass].hp);
+  });
+
+  it('둘 다 안 골랐어도 배정되어 진행된다', () => {
+    const r = autoSelectTankClasses(createFortressState('A', 'B', { seed: 0.5 }));
+    assert.equal(r.ok, true);
+    assert.equal(r.state.phase, 'aiming');
+    assert.ok(r.state.players.every((p) => p.tankClass));
+  });
+
+  it('select 단계가 아니면 거절한다', () => {
+    const s = createFortressState('A', 'B', { classes: { A: 'turtle', B: 'turtle' } });
+    assert.equal(autoSelectTankClasses(s).ok, false);
+  });
+});
