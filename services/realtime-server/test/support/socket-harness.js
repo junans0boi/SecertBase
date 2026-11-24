@@ -33,11 +33,12 @@ hooks.deregister();
 
 export class MemoryRedis {
   values = new Map();
-  async get(key) {
+  #read(key) {
     const item = this.values.get(key);
     if (!item || item.expiresAt <= Date.now()) { this.values.delete(key); return null; }
     return item.value;
   }
+  async get(key) { return this.#read(key); }
   async set(key, value, ...args) {
     if (args.includes('NX') && await this.get(key) !== null) return null;
     const seconds = args[args.indexOf('EX') + 1];
@@ -45,6 +46,7 @@ export class MemoryRedis {
     return 'OK';
   }
   async del(key) { return Number(this.values.delete(key)); }
+  async mget(...keys) { return keys.flat().map(key => this.#read(key)); }
   sets = new Map();
   async sadd(key, ...members) { const s = this.sets.get(key) ?? new Set(); members.forEach(m => s.add(m)); this.sets.set(key, s); return members.length; }
   async srem(key, ...members) { const s = this.sets.get(key); if (!s) return 0; members.forEach(m => s.delete(m)); return members.length; }
@@ -130,6 +132,8 @@ export async function fixture(t, { players = 2 } = {}) {
   const call = (index, event, payload) => clients[index].timeout(2000).emitWithAck(event, payload);
   return { redis, roomCode, clients, events, invites, results, call, tick, recover: () => handlers.recoverAfterRestart(),
     // 같은 사용자가 새 소켓으로 다시 접속한다(clients[index]를 새 소켓으로 바꾼다).
+    // 같은 사용자의 두 번째 소켓(기존 소켓은 그대로 둔다).
+    extraSocket: index => connect([11, 22][index]),
     reconnect: async index => { clients[index] = await connect([11, 22][index]); clients.pop(); return clients[index]; } };
 }
 

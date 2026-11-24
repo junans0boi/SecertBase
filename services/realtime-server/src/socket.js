@@ -416,6 +416,8 @@ const GAME_MODULE_BY_LOBBY_TYPE = new Map(GAME_MODULES.flatMap((mod) => [
 // 로비 카운트다운(클라이언트 game_lobby_screen.dart 5초) + 화면 전환 여유.
 export const LOBBY_COUNTDOWN_MS = 5300;
 const PENDING_GAME_TTL_SEC = 120;
+// 끊긴 사용자의 로비 자리를 정리하기 전에 기다리는 시간(순간 끊김 흡수).
+export const LOBBY_DISCONNECT_GRACE_MS = 10_000;
 const RESTART_REQUEST_TTL_SEC = 30;
 
 // 로비 시작 시 서버가 저장한 판돈/게임ID를 소비한다. 없으면 무료 판(stake 0).
@@ -706,6 +708,18 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       () => cancelRpsAfterDisconnect(roomCode, userId),
       SESSION_CLEANUP_GRACE_MS,
     );
+  };
+
+  // 로비 disconnect 정리. 17개 게임 종류를 하나씩 GET하지 않고 MGET 한 번으로 존재하는 로비만 찾는다.
+  const lobbyDisconnectKey = (roomCode, userId) => `lobby-disconnect:${roomCode}:${userId}`;
+  const cleanupLobbiesAfterDisconnect = async (roomCode, userId) => {
+    if (getPresence(io, roomCode).includes(userId)) return; // 그새 돌아왔다
+    const values = await redis.mget(gameTypes.map((gameType) => gameLobbyKey(roomCode, gameType)));
+    for (const [index, value] of values.entries()) {
+      if (!value) continue;
+      await cleanupLobbyForUser(io, roomCode, gameTypes[index], userId).catch((err) =>
+        console.error(`lobby cleanup error: ${err.message}`));
+    }
   };
 
   // 이어하기 게임: 마지막 뷰어가 나가도 유예 시간 동안은 상태를 지우지 않는다.
@@ -1046,6 +1060,7 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       socket.data.nickname = nickname;
       await socket.join(roomCode);
       cancelSessionCleanup(rpsDisconnectKey(roomCode, userId)); // 유예 중 돌아왔다
+      cancelSessionCleanup(lobbyDisconnectKey(roomCode, userId));
 
       const stateText = await redis.get(roomKey(roomCode));
       const state = stateText ? JSON.parse(stateText) : defaultState;
@@ -2773,9 +2788,14 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         return;
       }
       emitPresence(io, roomCode);
-      for (const gameType of gameTypes) {
-        cleanupLobbyForUser(io, roomCode, gameType, socket.data.userId).catch((err) =>
-          console.error(`lobby cleanup error: ${err.message}`),
+      // 로비 정리: 같은 사용자의 다른 살아있는 소켓이 있으면 건너뛰고, 아니면 짧은 유예 뒤
+      // 다시 확인해서 그때도 없을 때만 정리한다(순간 끊김에 로비 자리를 잃지 않게).
+      const lobbyUserId = socket.data.userId;
+      if (lobbyUserId && !getPresence(io, roomCode).includes(lobbyUserId)) {
+        scheduleSessionCleanup(
+          lobbyDisconnectKey(roomCode, lobbyUserId),
+          () => cleanupLobbiesAfterDisconnect(roomCode, lobbyUserId),
+          LOBBY_DISCONNECT_GRACE_MS,
         );
       }
 

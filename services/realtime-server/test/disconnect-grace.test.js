@@ -63,3 +63,61 @@ test('rps: a finished game is left alone after the grace period', async t => {
   await flush();
   assert.ok(await f.redis.get(rpsKey(f)));
 });
+
+// ── 로비 정리(서버 안정화 5) ─────────────────────────────────────────────────
+const LOBBY_GRACE = 10_000;
+const lobbyPlayers = async (f, gameType = 'rps') => {
+  const raw = await f.redis.get(lobbyKey(f, gameType));
+  return raw ? JSON.parse(raw).players : null;
+};
+
+test('lobby: a user with another live socket keeps their lobby seat when one socket drops', async t => {
+  const f = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: 5_000_000 });
+  await f.call(0, 'game:lobby:join', { gameType: 'rps' });
+  await f.extraSocket(0);
+  f.clients[0].disconnect();
+  await flush();
+  f.tick(LOBBY_GRACE + 1);
+  await flush();
+  assert.deepEqual(await lobbyPlayers(f), ['ALPHA-code']);
+});
+
+test('lobby: the seat is kept during the short grace and released if the user stays away', async t => {
+  const f = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: 6_000_000 });
+  await f.call(0, 'game:lobby:join', { gameType: 'rps' });
+  await f.call(1, 'game:lobby:join', { gameType: 'rps' });
+  f.clients[0].disconnect();
+  await flush();
+  assert.deepEqual(await lobbyPlayers(f), ['ALPHA-code', 'BETA-code'], 'not removed the instant the socket drops');
+  f.tick(LOBBY_GRACE + 1);
+  await flush();
+  assert.deepEqual(await lobbyPlayers(f), ['BETA-code']);
+});
+
+test('lobby: coming back within the grace keeps the seat', async t => {
+  const f = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: 7_000_000 });
+  await f.call(0, 'game:lobby:join', { gameType: 'rps' });
+  await f.call(1, 'game:lobby:join', { gameType: 'rps' });
+  f.clients[0].disconnect();
+  await flush();
+  await f.reconnect(0);
+  f.tick(LOBBY_GRACE + 1);
+  await flush();
+  assert.deepEqual(await lobbyPlayers(f), ['ALPHA-code', 'BETA-code']);
+});
+
+test('lobby: disconnect cleanup reads the lobby keys in one round trip, not once per game type', async t => {
+  const f = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date'], now: 8_000_000 });
+  const lobbyGets = [];
+  const get = f.redis.get.bind(f.redis);
+  f.redis.get = async key => { if (String(key).startsWith('lobby:')) lobbyGets.push(key); return get(key); };
+  f.clients[0].disconnect();
+  await flush();
+  f.tick(LOBBY_GRACE + 1);
+  await flush();
+  assert.ok(lobbyGets.length <= 1, `lobby GETs: ${lobbyGets.length}`);
+});
