@@ -398,6 +398,9 @@ const withLobbyLock = (key, fn) => {
 
 const roomKey = (roomCode) => `room:${roomCode}:state`;
 const bombGameKey = (roomCode) => `bomb:${roomCode}:game`;
+// 폭발로 판 키가 지워져도 재대결이 제한 시간을 이어받게 직전 판의 설정만 남긴다.
+const bombLastKey = (roomCode) => `bomb:${roomCode}:last`;
+const BOMB_LAST_TTL_SEC = 3600;
 const gameLobbyKey = (roomCode, gameType) => `lobby:${roomCode}:${gameType}`;
 const rpsGameKey = (roomCode) => `rps:${roomCode}:game`;
 const marbleGameKey = (roomCode) => `marble:${roomCode}:game`;
@@ -635,6 +638,7 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
     const loser = gameState.currentPlayer;
     const winner = gameState.players.find((p) => p !== loser);
     clearBombTimer(roomCode);
+    await redis.set(bombLastKey(roomCode), JSON.stringify({ duration: gameState.duration }), "EX", BOMB_LAST_TTL_SEC);
     await redis.del(bombGameKey(roomCode));
     io.to(roomCode).emit("game:bomb:exploded", {
       loser,
@@ -974,6 +978,16 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       console.error(`[recover] marble countdown failed: ${err.message}`);
     }
     try {
+      for (const key of await scanKeys(redis, bombGameKey("*"))) {
+        const raw = await redis.get(key);
+        if (!raw) continue;
+        const roomCode = roomCodeFromKey(bombGameKey, key);
+        if (roomCode) scheduleBombExplosion(roomCode, JSON.parse(raw));
+      }
+    } catch (err) {
+      console.error(`[recover] bomb timer failed: ${err.message}`);
+    }
+    try {
       result.settlements = await retryPendingForRoom(io);
     } catch (err) {
       console.error(`[recover] settlement retry failed: ${err.message}`);
@@ -1018,7 +1032,7 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
     } else if (gameType === "tank") {
       await restartTankGame(roomCode, p1, p2);
     } else if (gameType === "bomb") {
-      const previousBombText = await redis.get(bombGameKey(roomCode));
+      const previousBombText = (await redis.get(bombGameKey(roomCode))) ?? (await redis.get(bombLastKey(roomCode)));
       const previousBombDuration = previousBombText ? Math.round((JSON.parse(previousBombText).duration ?? 30000) / 1000) : 30;
       const gameState = createBombGameState(orderedPlayers, previousBombDuration);
       await redis.set(bombGameKey(roomCode), JSON.stringify(gameState), "EX", 300);
@@ -1462,6 +1476,8 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         
         if (bombGame) {
           const game = JSON.parse(bombGame);
+          // 서버가 재시작됐다면 폭발 타이머가 사라졌으니 다시 건다(같은 마감이라 중복해도 안전하다).
+          scheduleBombExplosion(roomCode, game);
           const elapsed = Math.floor((Date.now() - game.startTime) / 1000);
           const remaining = Math.max(0, Math.round(game.duration / 1000) - elapsed);
 
