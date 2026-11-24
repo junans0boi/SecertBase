@@ -61,7 +61,87 @@ class _GameNoticeListenerState extends State<GameNoticeListener> {
   }
 
   @override
-  Widget build(BuildContext context) => widget.child;
+  Widget build(BuildContext context) =>
+      GameConnectionBanner(child: widget.child);
+}
+
+class _BannerScope extends InheritedWidget {
+  const _BannerScope({required super.child});
+
+  @override
+  bool updateShouldNotify(_BannerScope old) => false;
+}
+
+/// 게임 화면 위에 서버 연결 끊김·재연결 중 배너를 겹쳐 보여준다.
+/// GameScaffold와 GameMenuListener가 겹쳐 있어도 가장 바깥 하나만 그린다.
+class GameConnectionBanner extends StatelessWidget {
+  final Widget child;
+
+  const GameConnectionBanner({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    if (context.getInheritedWidgetOfExactType<_BannerScope>() != null) {
+      return child;
+    }
+    final socket = SocketService();
+    return _BannerScope(
+      child: ListenableBuilder(
+        listenable: socket,
+        child: child,
+        builder: (context, child) => Stack(
+          fit: StackFit.passthrough,
+          children: [
+            child!,
+            if (socket.linkLost)
+              const Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: _LinkLostBar(),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _LinkLostBar extends StatelessWidget {
+  const _LinkLostBar();
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      liveRegion: true,
+      child: Material(
+        color: const Color(0xFFB3261E),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: const [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: Colors.white,
+                ),
+              ),
+              SizedBox(width: 10),
+              Flexible(
+                child: Text(
+                  '연결이 끊겼어요. 다시 연결하는 중…',
+                  style: TextStyle(color: Colors.white, fontSize: 13),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// 게임별 안내가 지금 화면에 해당하는지. 제로는 서버에서 `rps`로 다룬다.
