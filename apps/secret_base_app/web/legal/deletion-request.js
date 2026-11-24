@@ -1,3 +1,5 @@
+// 설정 지점(단 한 곳): 운영자가 확정한 삭제 요청 수신 이메일 주소를 아래 값에 넣으면 이메일 접수 버튼이 켜진다.
+// 확인되지 않은 주소는 넣지 말 것. (비워 두면 버튼 비활성)
 // Populate only after the owner verifies the deletion-request mailbox.
 // The existing app contact label is not evidence of verified ownership/receipt.
 export const verifiedOperatorEmail = '';

@@ -118,7 +118,9 @@ References: [Google OAuth client setup](https://support.google.com/cloud/answer/
 
 ## Legal pages: integration prerequisites
 
-Canonical URLs: `https://secretbase.cloud/privacy`, `/terms`, `/delete-account`.
+App/Play URLs: `https://secretbase.cloud/privacy.html`, `/terms.html`, `/account-deletion.html`
+(the extension-less `/privacy`, `/terms`, `/delete-account` return the Flutter shell on the production
+nginx unless it is told to serve the documents; see the nginx note in the legal-URL hand-over).
 The legacy host alias is **`secertbase.kro.kr`**; the tickets' other spelling is
 not a deployment domain. Express serves the canonical paths, trailing-slash
 paths and `privacy.html`, `terms.html`, `delete-account.html` and the existing

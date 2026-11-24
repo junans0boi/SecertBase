@@ -46,9 +46,9 @@ void main() {
       await tester.pump();
     }
     expect(launched.toSet(), {
-      'https://secretbase.cloud/privacy',
-      'https://secretbase.cloud/terms',
-      'https://secretbase.cloud/delete-account',
+      'https://secretbase.cloud/privacy.html',
+      'https://secretbase.cloud/terms.html',
+      'https://secretbase.cloud/account-deletion.html',
     });
   });
 }

@@ -36,7 +36,7 @@ for (const [route, title, aliases] of pages) {
         assert.match(response.headers.get('content-type'), /text\/html/);
         const html = await response.text();
         assert.ok(html.includes(`<h1>${title}</h1>`), url);
-        assert.ok(html.includes(`href="https://secretbase.cloud/${route}"`));
+        assert.ok(html.includes(`href="https://secretbase.cloud/${aliases[aliases.length - 1]}"`));
         assert.ok(!html.includes('flutter_bootstrap.js'));
       }
     });
@@ -61,8 +61,21 @@ for (const [route, title, aliases] of pages) {
 
 test('privacy draft describes actual collection and retention limitations', async () => {
   const html = await readFile(new URL('privacy/index.html', webRoot), 'utf8');
-  for (const text of ['법률 검토 미완료', '생년월일', '사진', '영상', '장소', '푸시 토큰', '심리검사', '상담', '출생', '30세대', '완전 파기', '운영자', '미확인']) {
+  for (const text of ['법률 검토 미완료', '생년월일', '사진', '영상', '장소', '푸시 토큰', '심리검사', '상담', '출생', '30세대', '완전 파기', '운영자', '미확인',
+    '35개 테이블', '30개 테이블', '쪽지', '데이트 계획', '마주 열기', '기지 초대장', '위젯', '방해금지', '빈칸']) {
     assert.ok(html.includes(text), text);
   }
   assert.ok(!html.includes('30일 이내에 파기합니다'));
+});
+
+test('app legal URLs point at documents that exist in web/ and are not the Flutter shell', async () => {
+  const source = await readFile(new URL('../../../apps/secret_base_app/lib/core/legal_urls.dart', import.meta.url), 'utf8');
+  const urls = [...source.matchAll(/'(https:\/\/secretbase\.cloud\/[^']+)'/g)].map(match => new URL(match[1]));
+  assert.equal(urls.length, 3);
+  for (const url of urls) {
+    assert.match(url.pathname, /\.html$/, url.href);
+    const html = await readFile(new URL(url.pathname.slice(1), webRoot), 'utf8');
+    assert.ok(!html.includes('flutter_bootstrap.js'), url.href);
+    assert.ok(html.includes(`<link rel="canonical" href="${url.href}">`), url.href);
+  }
 });
