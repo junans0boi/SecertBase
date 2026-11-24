@@ -9,6 +9,7 @@ import {
   registerGameSessionHandlers,
   resolveLobbyJoinForResume,
   cleanupGameSessionOnDisconnect,
+  SESSION_CLEANUP_GRACE_MS,
 } from "./game-session.js";
 import { query } from "./db.js";
 import { redis } from "./redis.js";
@@ -684,6 +685,29 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
     marbleCountdownTimers.set(roomCode, { handle, gameId: state.id, until });
   };
 
+  // 가위바위보 disconnect 유예: 끊긴 사용자가 유예 안에 돌아오지 못했을 때만 판을 취소한다.
+  const rpsDisconnectKey = (roomCode, userId) => `rps-disconnect:${roomCode}:${userId}`;
+  const isRpsParticipantGame = (rpsGame, userId) => !rpsGame.gameWinner && rpsGame.players?.includes(userId);
+  const cancelRpsAfterDisconnect = async (roomCode, userId) => {
+    if (getPresence(io, roomCode).includes(userId)) return; // 그새 돌아왔다
+    await withRoomLock(roomCode, async () => {
+      const rpsRaw = await redis.get(rpsGameKey(roomCode));
+      if (!rpsRaw) return;
+      if (!isRpsParticipantGame(JSON.parse(rpsRaw), userId)) return;
+      await redis.del(rpsGameKey(roomCode));
+      io.to(roomCode).emit("game:rps:cancelled", { reason: "player_disconnected", by: userId });
+    });
+  };
+  const scheduleRpsDisconnectCancel = async (roomCode, userId) => {
+    const rpsRaw = await redis.get(rpsGameKey(roomCode));
+    if (!rpsRaw || !isRpsParticipantGame(JSON.parse(rpsRaw), userId)) return;
+    scheduleSessionCleanup(
+      rpsDisconnectKey(roomCode, userId),
+      () => cancelRpsAfterDisconnect(roomCode, userId),
+      SESSION_CLEANUP_GRACE_MS,
+    );
+  };
+
   // 이어하기 게임: 마지막 뷰어가 나가도 유예 시간 동안은 상태를 지우지 않는다.
   const sessionCleanupTimers = new Map();
   const scheduleSessionCleanup = (key, run, delayMs) => {
@@ -1021,6 +1045,7 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
       socket.data.profileEmoji = profileEmoji ?? "🙂";
       socket.data.nickname = nickname;
       await socket.join(roomCode);
+      cancelSessionCleanup(rpsDisconnectKey(roomCode, userId)); // 유예 중 돌아왔다
 
       const stateText = await redis.get(roomKey(roomCode));
       const state = stateText ? JSON.parse(stateText) : defaultState;
@@ -2759,17 +2784,12 @@ export const registerSocketHandlers = (io, { timerApi = { setTimeout, clearTimeo
         console.error(`game session cleanup error: ${err.message}`),
       );
 
-      // 가위바위보: 끊긴 사용자의 다른 소켓이 없고, 그 사용자가 참가 중인 미완료 판이 있을 때만 취소한다.
+      // 가위바위보: 끊긴 사용자의 다른 소켓이 없고 그 사용자가 참가 중인 미완료 판이 있으면,
+      // 다른 게임과 같은 유예(150초) 뒤에도 돌아오지 않았을 때만 취소한다.
       const leftUserId = socket.data.userId;
-      if (!getPresence(io, roomCode).includes(leftUserId)) {
-        void withRoomLock(roomCode, async () => {
-          const rpsRaw = await redis.get(rpsGameKey(roomCode));
-          if (!rpsRaw) return;
-          const rpsGame = JSON.parse(rpsRaw);
-          if (rpsGame.gameWinner || !rpsGame.players?.includes(leftUserId)) return;
-          await redis.del(rpsGameKey(roomCode));
-          io.to(roomCode).emit("game:rps:cancelled", { reason: "player_disconnected", by: leftUserId });
-        }).catch((err) => console.error(`rps cancel error: ${err.message}`));
+      if (leftUserId && !getPresence(io, roomCode).includes(leftUserId)) {
+        scheduleRpsDisconnectCancel(roomCode, leftUserId).catch((err) =>
+          console.error(`rps disconnect schedule error: ${err.message}`));
       }
     });
   });

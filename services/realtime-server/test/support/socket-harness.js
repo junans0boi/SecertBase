@@ -115,7 +115,7 @@ export async function fixture(t, { players = 2 } = {}) {
     await flush();
     assert.equal(pendingTimers.size, 0, 'server close must clear pending game timers');
   });
-  for (const userId of [11, 22].slice(0, players)) {
+  const connect = async userId => {
     const client = createClient(`http://127.0.0.1:${httpServer.address().port}`, {
       transports: ['websocket'], reconnection: false,
       auth: { token: jwt.sign({ userId }, secret) },
@@ -123,9 +123,13 @@ export async function fixture(t, { players = 2 } = {}) {
     clients.push(client);
     await new Promise((resolve, reject) => { client.once('connect', resolve); client.once('connect_error', reject); });
     assert.equal((await client.timeout(2000).emitWithAck('session:join', {})).ok, true);
-  }
+    return client;
+  };
+  for (const userId of [11, 22].slice(0, players)) await connect(userId);
   const events = [];
   const call = (index, event, payload) => clients[index].timeout(2000).emitWithAck(event, payload);
-  return { redis, roomCode, clients, events, invites, results, call, tick, recover: () => handlers.recoverAfterRestart() };
+  return { redis, roomCode, clients, events, invites, results, call, tick, recover: () => handlers.recoverAfterRestart(),
+    // 같은 사용자가 새 소켓으로 다시 접속한다(clients[index]를 새 소켓으로 바꾼다).
+    reconnect: async index => { clients[index] = await connect([11, 22][index]); clients.pop(); return clients[index]; } };
 }
 
