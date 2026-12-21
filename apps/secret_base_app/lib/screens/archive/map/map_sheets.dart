@@ -218,6 +218,8 @@ class _PlaceImagePicker extends StatelessWidget {
   final PlaceImageCandidate? selected;
   final bool enabled;
   final ValueChanged<PlaceImageCandidate?> onSelect;
+  final String title;
+  final String? hint;
 
   const _PlaceImagePicker({
     required this.loading,
@@ -225,6 +227,8 @@ class _PlaceImagePicker extends StatelessWidget {
     required this.selected,
     required this.enabled,
     required this.onSelect,
+    this.title = '대표 사진',
+    this.hint,
   });
 
   static const double _size = 64;
@@ -271,7 +275,7 @@ class _PlaceImagePicker extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text('대표 사진', style: V2Text.cap.copyWith(color: p.sub)),
+        Text(title, style: V2Text.cap.copyWith(color: p.sub)),
         const SizedBox(height: V2Space.x2),
         SizedBox(
           height: _size,
@@ -341,6 +345,10 @@ class _PlaceImagePicker extends StatelessWidget {
               : '출처: ${source ?? '웹 검색'}',
           style: V2Text.cap.copyWith(color: p.muted),
         ),
+        if (hint != null) ...[
+          const SizedBox(height: V2Space.x1),
+          Text(hint!, style: V2Text.cap.copyWith(color: p.muted)),
+        ],
       ],
     );
   }
@@ -876,6 +884,11 @@ class EditPlaceResult {
   final DateTime date;
   final XFile? newImage;
   final bool removeImage;
+
+  /// True when the searched place photo was picked, swapped or removed;
+  /// [placeImage] is then the new one (null = no place photo).
+  final bool placeImageChanged;
+  final PlaceImageCandidate? placeImage;
   const EditPlaceResult({
     required this.memo,
     required this.tags,
@@ -883,6 +896,8 @@ class EditPlaceResult {
     required this.date,
     this.newImage,
     this.removeImage = false,
+    this.placeImageChanged = false,
+    this.placeImage,
   });
 }
 
@@ -890,11 +905,20 @@ class EditPlaceSheet extends StatefulWidget {
   final Map<String, dynamic> pin;
   final String baseUrl;
   final Future<void> Function(EditPlaceResult) onSave;
+
+  /// Looks up place photo candidates by the place name. Null hides the row.
+  final Future<List<PlaceImageCandidate>> Function(String query)? loadImages;
+
+  /// True when a photo record is linked to this place (it outranks the
+  /// searched photo as the cover).
+  final bool hasMomentPhoto;
   const EditPlaceSheet({
     super.key,
     required this.pin,
     required this.baseUrl,
     required this.onSave,
+    this.loadImages,
+    this.hasMomentPhoto = false,
   });
 
   @override
@@ -914,14 +938,52 @@ class _EditPlaceSheetState extends State<EditPlaceSheet> {
   bool _saving = false;
   String? _error;
 
+  // 검색 사진: 지금 저장된 사진을 고른 상태로 시작하고, 바꿨을 때만 보낸다.
+  late final PlaceImageCandidate? _savedPlaceImage =
+      PlaceImageCandidate.fromJson({
+        'imageUrl': widget.pin['place_image_url'],
+        'sourceUrl': widget.pin['place_image_source_url'],
+        'sourceName': widget.pin['place_image_source_name'],
+      });
+  late PlaceImageCandidate? _placeImage = _savedPlaceImage;
+  late List<PlaceImageCandidate> _placeImages = [?_savedPlaceImage];
+  bool _loadingPlaceImages = false;
+
   bool get _visited => pinStatus(widget.pin) == 'visited';
   bool get _hasPhoto =>
       '${widget.pin['media_url'] ?? ''}'.trim().isNotEmpty && !_removeImage;
+  bool get _placeImageChanged =>
+      _placeImage?.imageUrl != _savedPlaceImage?.imageUrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPlaceImages();
+  }
 
   @override
   void dispose() {
     _memo.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadPlaceImages() async {
+    final load = widget.loadImages;
+    final name = '${widget.pin['place_name'] ?? ''}'.trim();
+    if (load == null || name.isEmpty) return;
+    setState(() => _loadingPlaceImages = true);
+    final found = await load(name);
+    if (!mounted) return;
+    final saved = _savedPlaceImage;
+    setState(() {
+      _loadingPlaceImages = false;
+      _placeImages = [
+        // 저장된 사진이 검색 결과에서 빠졌어도 고른 상태로 보이게 맨 앞에 둔다.
+        if (saved != null && !found.any((i) => i.imageUrl == saved.imageUrl))
+          saved,
+        ...found,
+      ];
+    });
   }
 
   Future<void> _pickImage() async {
@@ -966,6 +1028,8 @@ class _EditPlaceSheetState extends State<EditPlaceSheet> {
           date: _date,
           newImage: _image,
           removeImage: _removeImage,
+          placeImageChanged: _placeImageChanged,
+          placeImage: _placeImage,
         ),
       );
     } catch (_) {
@@ -1082,6 +1146,24 @@ class _EditPlaceSheetState extends State<EditPlaceSheet> {
             ],
           ],
         ),
+        if (widget.loadImages != null &&
+            (_loadingPlaceImages || _placeImages.isNotEmpty)) ...[
+          const SizedBox(height: V2Space.x4),
+          KeyedSubtree(
+            key: const Key('map_edit_place_images'),
+            child: _PlaceImagePicker(
+              title: '검색한 사진',
+              loading: _loadingPlaceImages,
+              images: _placeImages,
+              selected: _placeImage,
+              enabled: !_saving,
+              onSelect: (image) => setState(() => _placeImage = image),
+              hint: (_hasPhoto || _image != null || widget.hasMomentPhoto)
+                  ? '직접 올린 사진이나 기록 사진이 있으면 그 사진이 먼저 보여요'
+                  : null,
+            ),
+          ),
+        ],
         if (_error != null) ...[
           const SizedBox(height: V2Space.x3),
           V2Banner(tone: V2BannerTone.err, message: _error!),

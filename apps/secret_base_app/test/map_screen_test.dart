@@ -550,6 +550,108 @@ void main() {
       );
     });
 
+    testWidgets('edit sheet swaps or removes the searched place photo', (
+      tester,
+    ) async {
+      final patches = <Map<String, dynamic>>[];
+      String? imageQuery;
+      Future<void> openEdit() async {
+        // 저장 뒤에는 상세 시트가 다시 열리므로 그때는 핀을 누르지 않는다.
+        if (find.byKey(const Key('map_detail_more')).evaluate().isEmpty) {
+          await tester.tap(find.byKey(const Key('map-pin-2')));
+          for (var i = 0; i < 4; i++) {
+            await tester.pump(const Duration(seconds: 1));
+          }
+        }
+        await tester.tap(find.byKey(const Key('map_detail_more')));
+        await tester.pump();
+        await tester.ensureVisible(find.byKey(const Key('map_detail_edit')));
+        await tester.tap(find.byKey(const Key('map_detail_edit')));
+        for (var i = 0; i < 3; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+      }
+
+      Future<void> save() async {
+        await tester.ensureVisible(find.byKey(const Key('map_edit_save')));
+        await tester.tap(find.byKey(const Key('map_edit_save')));
+        for (var i = 0; i < 4; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+      }
+
+      await withMap(
+        tester,
+        () async {
+          await openEdit();
+          expect(imageQuery, '한강 피크닉');
+          expect(
+            find.byKey(const Key('map_edit_place_images')),
+            findsOneWidget,
+          );
+          // 저장된 사진이 검색 결과에 없어도 맨 앞에 고른 상태로 보인다.
+          expect(find.text('출처: 예전블로그'), findsOneWidget);
+          expect(find.byKey(const Key('map_add_image_3')), findsOneWidget);
+
+          // 그대로 저장하면 검색 사진 필드를 보내지 않는다.
+          await save();
+          expect(patches.last.containsKey('place_image_url'), isFalse);
+
+          await openEdit();
+          await tester.ensureVisible(find.byKey(const Key('map_add_image_3')));
+          await tester.tap(find.byKey(const Key('map_add_image_3')));
+          await tester.pump();
+          expect(find.text('출처: 다이닝코드'), findsOneWidget);
+          await save();
+          expect(patches.last['place_image_url'], 'https://img.test/2.jpg');
+          expect(patches.last['place_image_source_name'], '다이닝코드');
+
+          await openEdit();
+          await tester.ensureVisible(
+            find.byKey(const Key('map_add_image_none')),
+          );
+          await tester.tap(find.byKey(const Key('map_add_image_none')));
+          await tester.pump();
+          await save();
+          expect(patches.last['place_image_url'], '');
+        },
+        handleRequest: (request) async {
+          if (request.url.path == '/api/places/images') {
+            imageQuery = request.url.queryParameters['q'];
+            return jsonResponse({
+              'ok': true,
+              'images': [
+                for (final i in [1, 2])
+                  {
+                    'imageUrl': 'https://img.test/$i.jpg',
+                    'thumbnailUrl': 'https://thumb.test/$i.jpg',
+                    'sourceName': i == 1 ? '네이버블로그' : '다이닝코드',
+                  },
+              ],
+            }, 200);
+          }
+          if (request.method == 'PATCH') {
+            patches.add(jsonDecode(request.body) as Map<String, dynamic>);
+            return jsonResponse({'ok': true}, 200);
+          }
+          if (request.url.path == '/api/map') {
+            return jsonResponse({
+              'ok': true,
+              'pins': [
+                pins[0],
+                {
+                  ...pins[1],
+                  'place_image_url': 'https://img.test/old.jpg',
+                  'place_image_source_name': '예전블로그',
+                },
+              ],
+            }, 200);
+          }
+          return jsonResponse({'ok': true, 'reviews': []}, 200);
+        },
+      );
+    });
+
     testWidgets('save failure keeps the form and allows retry', (tester) async {
       var failing = true;
       await withMap(

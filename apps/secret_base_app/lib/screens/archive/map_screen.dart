@@ -548,6 +548,8 @@ class _MapScreenState extends State<MapScreen> {
       builder: (ctx) => EditPlaceSheet(
         pin: pin,
         baseUrl: _auth.baseUrl,
+        loadImages: _api.searchPlaceImages,
+        hasMomentPhoto: latestPinMomentPhoto(pin, _posts) != null,
         onSave: (r) async {
           final fields = <String, dynamic>{
             'memo': composePinMemo(r.memo, r.tags),
@@ -555,6 +557,9 @@ class _MapScreenState extends State<MapScreen> {
             if (r.removeImage && r.newImage == null) 'media_url': '',
             if (visited && r.rating > 0) 'rating': r.rating,
             if (visited) 'visit_date': dateValue(r.date),
+            // 빈 값은 서버에서 검색 사진 세 필드를 모두 지운다.
+            if (r.placeImageChanged)
+              ...(r.placeImage?.toPinFields() ?? {'place_image_url': ''}),
           };
           await _api.updatePin(id, fields: fields, newImage: r.newImage);
           saved = true;
