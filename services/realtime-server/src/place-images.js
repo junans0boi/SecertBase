@@ -83,7 +83,87 @@ export function filterPlaceImages(documents, limit = 6) {
   return images;
 }
 
-export async function searchPlaceImages({ query, limit = 6, config, fetchImpl = fetch }) {
+// 같은 검색어는 하루 동안 다시 묻지 않는다(카카오 이미지 검색 무료 한도: 하루 30,000건).
+// 진행 중인 요청도 담아 두어 동시에 들어온 같은 검색어는 한 번만 호출한다.
+// 서버가 한 프로세스라 메모리로 충분하고, 재시작하면 비워진다.
+export const PLACE_IMAGE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const PLACE_IMAGE_EMPTY_CACHE_TTL_MS = 60 * 60 * 1000;
+export const PLACE_IMAGE_CACHE_MAX_ENTRIES = 1000;
+
+export function placeImageCacheKey(query, limit) {
+  return `${limit}:${String(query || '').trim().replace(/\s+/g, ' ').toLowerCase()}`;
+}
+
+export function createPlaceImageCache({
+  ttlMs = PLACE_IMAGE_CACHE_TTL_MS,
+  emptyTtlMs = PLACE_IMAGE_EMPTY_CACHE_TTL_MS,
+  maxEntries = PLACE_IMAGE_CACHE_MAX_ENTRIES,
+  now = () => Date.now(),
+} = {}) {
+  const entries = new Map();
+
+  const evict = () => {
+    while (entries.size > maxEntries) {
+      entries.delete(entries.keys().next().value);
+    }
+  };
+
+  return {
+    get size() {
+      return entries.size;
+    },
+
+    async getOrLoad(key, load) {
+      const hit = entries.get(key);
+      if (hit && hit.expiresAt > now()) {
+        // 최근에 쓴 항목을 뒤로 보내 오래 안 쓴 것부터 밀려나게 한다.
+        entries.delete(key);
+        entries.set(key, hit);
+        return hit.promise;
+      }
+      if (hit) entries.delete(key);
+
+      const entry = { promise: null, expiresAt: Infinity };
+      entry.promise = Promise.resolve()
+        .then(load)
+        .then(
+          (images) => {
+            // 결과가 없으면 짧게만 둔다(새 장소는 곧 글이 올라올 수 있다).
+            entry.expiresAt = now() + (images.length > 0 ? ttlMs : emptyTtlMs);
+            return images;
+          },
+          (err) => {
+            // 실패는 저장하지 않는다: 다음 요청이 다시 시도한다.
+            if (entries.get(key) === entry) entries.delete(key);
+            throw err;
+          },
+        );
+      entries.set(key, entry);
+      evict();
+      return entry.promise;
+    },
+
+    clear() {
+      entries.clear();
+    },
+  };
+}
+
+export const placeImageCache = createPlaceImageCache();
+
+export async function searchPlaceImages({
+  query,
+  limit = 6,
+  config,
+  fetchImpl = fetch,
+  cache = null,
+}) {
+  if (cache && String(query || '').trim()) {
+    return cache.getOrLoad(placeImageCacheKey(query, limit), () =>
+      searchPlaceImages({ query, limit, config, fetchImpl }),
+    );
+  }
+
   const trimmedQuery = String(query || '').trim();
   if (!trimmedQuery) return [];
 

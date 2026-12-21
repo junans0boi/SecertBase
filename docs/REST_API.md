@@ -747,6 +747,8 @@ place_search_failed
 
 Returns candidate photos for a place from Kakao (Daum) image search, using `KAKAO_REST_API_KEY`. Results are mostly blog and review-site photos, so the app shows them as choices and the user picks one (or none); nothing is attached automatically. The backend drops shopping product images (`shop-phinf.pstatic.net`) and keeps at most one photo per source post (`sourceUrl`).
 
+Results are cached in memory per normalized query (spacing/case ignored) for 24 hours, or 1 hour when nothing was found; failures are not cached, and concurrent requests for the same query share one upstream call. The cache keeps up to 1,000 queries and is cleared on restart. Kakao image search is free up to 30,000 calls per day per app.
+
 Query parameters:
 
 ```text

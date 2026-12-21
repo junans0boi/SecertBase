@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  createPlaceImageCache,
   filterPlaceImages,
   isShoppingImage,
   parsePlaceImageFields,
+  placeImageCacheKey,
   searchPlaceImages,
 } from '../src/place-images.js';
 import { REQUIRED_SCHEMA } from '../src/schema-readiness.js';
@@ -148,4 +150,93 @@ test('map_pins place photo columns are required at startup', () => {
   for (const column of ['place_image_url', 'place_image_source_url', 'place_image_source_name']) {
     assert.ok(REQUIRED_SCHEMA.map_pins.includes(column));
   }
+});
+
+const okFetch = (calls) => async (url) => {
+  calls.push(new URL(url).searchParams.get('query'));
+  return { ok: true, json: async () => ({ documents }) };
+};
+
+test('placeImageCacheKey ignores spacing and case', () => {
+  assert.equal(placeImageCacheKey('  깡우동   까치산역점 ', 6), placeImageCacheKey('깡우동 까치산역점', 6));
+  assert.equal(placeImageCacheKey('Cafe ABC', 6), placeImageCacheKey('cafe abc', 6));
+  assert.notEqual(placeImageCacheKey('카페', 6), placeImageCacheKey('카페', 3));
+});
+
+test('cached search calls Kakao once per query for a day', async () => {
+  let clock = 0;
+  const cache = createPlaceImageCache({ now: () => clock });
+  const calls = [];
+  const search = (query) =>
+    searchPlaceImages({ query, config: { KAKAO_REST_API_KEY: 'k' }, fetchImpl: okFetch(calls), cache });
+
+  const first = await search('깡우동 까치산역점');
+  const again = await search(' 깡우동  까치산역점 ');
+  assert.deepEqual(again, first);
+  assert.equal(calls.length, 1);
+
+  clock += 23 * 60 * 60 * 1000;
+  await search('깡우동 까치산역점');
+  assert.equal(calls.length, 1);
+
+  clock += 2 * 60 * 60 * 1000;
+  await search('깡우동 까치산역점');
+  assert.equal(calls.length, 2);
+});
+
+test('concurrent requests for the same query share one Kakao call', async () => {
+  const cache = createPlaceImageCache();
+  const calls = [];
+  const search = () =>
+    searchPlaceImages({ query: '카페', config: { KAKAO_REST_API_KEY: 'k' }, fetchImpl: okFetch(calls), cache });
+  const [a, b] = await Promise.all([search(), search()]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(a, b);
+});
+
+test('empty results expire after an hour and failures are not cached', async () => {
+  let clock = 0;
+  const cache = createPlaceImageCache({ now: () => clock });
+  let calls = 0;
+  let fail = true;
+  const search = (query, docs = []) =>
+    searchPlaceImages({
+      query,
+      config: { KAKAO_REST_API_KEY: 'k' },
+      cache,
+      fetchImpl: async () => {
+        calls += 1;
+        if (fail) return { ok: false, status: 429 };
+        return { ok: true, json: async () => ({ documents: docs }) };
+      },
+    });
+
+  await assert.rejects(search('없는 가게'), /kakao_image_search_failed:429/);
+  assert.equal(cache.size, 0);
+  fail = false;
+  assert.deepEqual(await search('없는 가게'), []);
+  assert.equal(calls, 2);
+  clock += 30 * 60 * 1000;
+  await search('없는 가게');
+  assert.equal(calls, 2);
+  clock += 31 * 60 * 1000;
+  await search('없는 가게');
+  assert.equal(calls, 3);
+});
+
+test('cache keeps at most maxEntries, dropping the least recently used', async () => {
+  const cache = createPlaceImageCache({ maxEntries: 2 });
+  const calls = [];
+  const search = (query) =>
+    searchPlaceImages({ query, config: { KAKAO_REST_API_KEY: 'k' }, fetchImpl: okFetch(calls), cache });
+
+  await search('a');
+  await search('b');
+  await search('a'); // a를 최근으로
+  await search('c'); // b가 밀려난다
+  assert.equal(cache.size, 2);
+  await search('a');
+  assert.equal(calls.length, 3);
+  await search('b');
+  assert.equal(calls.length, 4);
 });

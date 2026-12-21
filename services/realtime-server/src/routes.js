@@ -14,7 +14,7 @@ import { query, transaction } from './db.js';
 import { parseJsonObject } from './shared/json-column.js';
 import { config } from './config.js';
 import { providerState, searchPlaces } from './place-search.js';
-import { parsePlaceImageFields, searchPlaceImages } from './place-images.js';
+import { parsePlaceImageFields, placeImageCache, searchPlaceImages } from './place-images.js';
 import { canEditMapPin, normalizeMapEditorUserId } from './map-ownership.js';
 import { partnerIdForCouple } from './couple-separation.js';
 import {
@@ -4201,7 +4201,7 @@ router.get('/places/images', async (req, res) => {
       return res.status(503).json({ ok: false, reason: 'place_images_not_configured' });
     }
 
-    const images = await searchPlaceImages({ query: q, limit, config });
+    const images = await searchPlaceImages({ query: q, limit, config, cache: placeImageCache });
     res.json({ ok: true, images });
   } catch (err) {
     console.error('[API] /places/images GET error:', err);
