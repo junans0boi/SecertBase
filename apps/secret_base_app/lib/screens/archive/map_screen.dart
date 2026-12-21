@@ -347,6 +347,7 @@ class _MapScreenState extends State<MapScreen> {
       builder: (ctx) => AddPlaceSheet(
         initialName: name,
         initialCategory: category,
+        loadImages: _api.searchPlaceImages,
         onSave: (r) async {
           await _savePin(point, r);
           if (ctx.mounted) Navigator.pop(ctx);
@@ -367,6 +368,7 @@ class _MapScreenState extends State<MapScreen> {
         lat: point.latitude,
         lng: point.longitude,
         visitDate: DateTime.now(),
+        placeImage: r.image,
       );
     } on MapApiException catch (e) {
       if (e.unpaired && mounted) setState(() => _error = e);
@@ -996,8 +998,8 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   String? _pinImage(Map<String, dynamic> pin) {
-    final raw = '${pin['media_url'] ?? ''}'.trim();
-    if (raw.isEmpty) return null;
+    final raw = pinCoverPhoto(pin, posts: _posts)?.raw;
+    if (raw == null) return null;
     return raw.startsWith('http') ? raw : '${_auth.baseUrl}$raw';
   }
 

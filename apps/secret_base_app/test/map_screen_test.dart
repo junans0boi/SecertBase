@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:secret_base_app/screens/archive/map/map_logic.dart'
+    show pinCoverPhoto;
 import 'package:secret_base_app/screens/archive/map/secret_map.dart';
 import 'package:secret_base_app/screens/archive/map_screen.dart';
 
@@ -126,6 +128,59 @@ void main() {
     );
 
     expect(linked.map((post) => post['id']), [1]);
+  });
+
+  test('pinCoverPhoto prefers our own photos over the searched one', () {
+    final pin = {
+      'id': 5,
+      'place_image_url': 'https://img.test/web.jpg',
+      'place_image_source_name': '네이버블로그',
+    };
+    final posts = [
+      {
+        'id': 1,
+        'map_pin_id': 5,
+        'media_type': 'image',
+        'media_url': '/uploads/old.jpg',
+        'captured_at': '2026-07-01T10:00:00Z',
+      },
+      {
+        'id': 2,
+        'map_pin_id': '5',
+        'media_type': 'image',
+        'media_url': '/uploads/new.jpg',
+        'captured_at': '2026-07-14T10:00:00Z',
+      },
+      {
+        'id': 3,
+        'map_pin_id': 5,
+        'media_type': 'video',
+        'media_url': '/uploads/clip.mp4',
+        'captured_at': '2026-08-01T10:00:00Z',
+      },
+      // 상대의 잠긴 오늘의 순간: 서버가 map_pin_id와 media_url을 지워서 보낸다.
+      {
+        'id': 4,
+        'map_pin_id': null,
+        'media_type': null,
+        'media_url': null,
+        'today_locked': true,
+      },
+    ];
+
+    expect(pinCoverPhoto(pin), (
+      raw: 'https://img.test/web.jpg',
+      source: '네이버블로그',
+    ));
+    expect(pinCoverPhoto(pin, posts: posts), (
+      raw: '/uploads/new.jpg',
+      source: null,
+    ));
+    expect(
+      pinCoverPhoto({...pin, 'media_url': '/uploads/pin.jpg'}, posts: posts),
+      (raw: '/uploads/pin.jpg', source: null),
+    );
+    expect(pinCoverPhoto({'id': 6}, posts: posts), isNull);
   });
 
   group('MapScreen 2.0', () {
@@ -389,6 +444,104 @@ void main() {
                     'latitude': 37.5,
                     'longitude': 127.0,
                   },
+              ],
+            }, 200);
+          }
+          return jsonResponse({'ok': true, 'reviews': []}, 200);
+        },
+      );
+    });
+
+    testWidgets('add sheet offers cover photos and saves the picked one', (
+      tester,
+    ) async {
+      Map<String, dynamic>? posted;
+      String? imageQuery;
+      await withMap(
+        tester,
+        () async {
+          await tester.tapAt(const Offset(100, 800));
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(seconds: 1));
+          expect(find.byKey(const Key('map_add_images')), findsNothing);
+          await tester.enterText(
+            find.byKey(const Key('map_add_name')),
+            '깡우동 까치산역점',
+          );
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump();
+          expect(imageQuery, '깡우동 까치산역점');
+          expect(find.byKey(const Key('map_add_images')), findsOneWidget);
+          expect(find.byKey(const Key('map_add_image_none')), findsOneWidget);
+          expect(find.byKey(const Key('map_add_image_2')), findsOneWidget);
+
+          await tester.tap(find.byKey(const Key('map_add_image_2')));
+          await tester.pump();
+          expect(find.text('출처: 다이닝코드'), findsOneWidget);
+          await tester.tap(find.byKey(const Key('map_add_wishlist')));
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(seconds: 1));
+          expect(posted?['place_image_url'], 'https://img.test/2.jpg');
+          expect(posted?['place_image_source_url'], 'https://src.test/2');
+          expect(posted?['place_image_source_name'], '다이닝코드');
+        },
+        handleRequest: (request) async {
+          if (request.url.path == '/api/places/images') {
+            imageQuery = request.url.queryParameters['q'];
+            return jsonResponse({
+              'ok': true,
+              'images': [
+                for (final i in [1, 2])
+                  {
+                    'imageUrl': 'https://img.test/$i.jpg',
+                    'thumbnailUrl': 'https://thumb.test/$i.jpg',
+                    'sourceUrl': 'https://src.test/$i',
+                    'sourceName': i == 1 ? '네이버블로그' : '다이닝코드',
+                  },
+              ],
+            }, 200);
+          }
+          if (request.method == 'POST' && request.url.path == '/api/map') {
+            posted = jsonDecode(request.body) as Map<String, dynamic>;
+            return jsonResponse({'ok': true, 'id': 3}, 200);
+          }
+          if (request.url.path == '/api/map') {
+            return jsonResponse({'ok': true, 'pins': pins}, 200);
+          }
+          return jsonResponse({'ok': true, 'reviews': []}, 200);
+        },
+      );
+    });
+
+    testWidgets('pin without own photo shows the place photo and its source', (
+      tester,
+    ) async {
+      await withMap(
+        tester,
+        () async {
+          await tester.tap(find.byKey(const Key('map-pin-2')));
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(seconds: 1));
+          expect(
+            find.byKey(const Key('map_detail_photo_source')),
+            findsOneWidget,
+          );
+          expect(find.text('사진 출처: 네이버블로그'), findsOneWidget);
+        },
+        handleRequest: (request) async {
+          if (request.url.path == '/api/map') {
+            return jsonResponse({
+              'ok': true,
+              'pins': [
+                pins[0],
+                {
+                  ...pins[1],
+                  'place_image_url': 'https://img.test/cover.jpg',
+                  'place_image_source_name': '네이버블로그',
+                },
               ],
             }, 200);
           }

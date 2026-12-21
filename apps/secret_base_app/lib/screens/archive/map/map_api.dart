@@ -7,6 +7,41 @@ import 'package:image_picker/image_picker.dart';
 import '../../../core/auth_service.dart';
 import 'map_logic.dart';
 
+/// A photo the user can pick as a place's cover (from `GET /places/images`).
+class PlaceImageCandidate {
+  final String imageUrl;
+  final String thumbnailUrl;
+  final String? sourceUrl;
+  final String? sourceName;
+
+  const PlaceImageCandidate({
+    required this.imageUrl,
+    required this.thumbnailUrl,
+    this.sourceUrl,
+    this.sourceName,
+  });
+
+  static PlaceImageCandidate? fromJson(Map<String, dynamic> json) {
+    final image = '${json['imageUrl'] ?? ''}'.trim();
+    if (!image.startsWith('http')) return null;
+    final thumb = '${json['thumbnailUrl'] ?? ''}'.trim();
+    final source = '${json['sourceUrl'] ?? ''}'.trim();
+    final name = '${json['sourceName'] ?? ''}'.trim();
+    return PlaceImageCandidate(
+      imageUrl: image,
+      thumbnailUrl: thumb.startsWith('http') ? thumb : image,
+      sourceUrl: source.isEmpty ? null : source,
+      sourceName: name.isEmpty ? null : name,
+    );
+  }
+
+  Map<String, dynamic> toPinFields() => {
+    'place_image_url': imageUrl,
+    'place_image_source_url': sourceUrl,
+    'place_image_source_name': sourceName,
+  };
+}
+
 class MapApiException implements Exception {
   final String code;
   final int? status;
@@ -139,6 +174,28 @@ class MapApi {
         .toList();
   });
 
+  /// Candidate photos for a place (Kakao image search via the server).
+  /// Best effort: the add sheet works without them, so failures are empty.
+  Future<List<PlaceImageCandidate>> searchPlaceImages(String query) async {
+    final q = query.trim();
+    if (q.isEmpty) return const [];
+    try {
+      final url = Uri.parse(
+        '$baseUrl/api/places/images',
+      ).replace(queryParameters: {'q': q, 'limit': '6'});
+      final data = _decode(await _client.get(url, headers: _headers));
+      return (data['images'] as List? ?? [])
+          .whereType<Map>()
+          .map(
+            (e) => PlaceImageCandidate.fromJson(Map<String, dynamic>.from(e)),
+          )
+          .whereType<PlaceImageCandidate>()
+          .toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
   /// Returns the new pin id when the server reports one.
   Future<int?> createPin({
     required String name,
@@ -147,6 +204,7 @@ class MapApi {
     required double lat,
     required double lng,
     DateTime? visitDate,
+    PlaceImageCandidate? placeImage,
   }) => _guard(() async {
     final res = await _client.post(
       Uri.parse('$baseUrl/api/map'),
@@ -163,6 +221,7 @@ class MapApi {
         'longitude': lng,
         'status': status,
         'emotion_tags': <String>[],
+        if (placeImage != null) ...placeImage.toPinFields(),
       }),
     );
     final data = _decode(res);

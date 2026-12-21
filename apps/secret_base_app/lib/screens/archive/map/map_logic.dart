@@ -259,3 +259,45 @@ String mapPlaceCategory(String categoryText) {
   }
   return '기타';
 }
+
+/// A pin's cover photo, our own photos first:
+/// 1. a photo uploaded on the pin itself,
+/// 2. the latest photo record linked to the pin ([posts] is the couple feed,
+///    where a partner's unrevealed 오늘의 순간 is already masked server-side),
+/// 3. the place photo picked from image search (shown with its source).
+({String raw, String? source})? pinCoverPhoto(
+  Map<String, dynamic> pin, {
+  List<Map<String, dynamic>> posts = const [],
+}) {
+  final own = '${pin['media_url'] ?? ''}'.trim();
+  if (own.isNotEmpty) return (raw: own, source: null);
+  final moment = latestPinMomentPhoto(pin, posts);
+  if (moment != null) return (raw: moment, source: null);
+  final place = '${pin['place_image_url'] ?? ''}'.trim();
+  if (!place.startsWith('http')) return null;
+  final name = '${pin['place_image_source_name'] ?? ''}'.trim();
+  return (raw: place, source: name.isEmpty ? '웹 검색' : name);
+}
+
+/// The newest photo record linked to [pin] by `map_pin_id` (videos skipped).
+String? latestPinMomentPhoto(
+  Map<String, dynamic> pin,
+  List<Map<String, dynamic>> posts,
+) {
+  final pinId = placeIntForMap(pin['id']);
+  if (pinId == null) return null;
+  String? best;
+  var bestAt = '';
+  for (final post in posts) {
+    if (placeIntForMap(post['map_pin_id']) != pinId) continue;
+    if ('${post['media_type'] ?? ''}' != 'image') continue;
+    final url = '${post['media_url'] ?? ''}'.trim();
+    if (url.isEmpty) continue;
+    final at = '${post['captured_at'] ?? post['taken_at'] ?? ''}';
+    if (best == null || at.compareTo(bestAt) > 0) {
+      best = url;
+      bestAt = at;
+    }
+  }
+  return best;
+}

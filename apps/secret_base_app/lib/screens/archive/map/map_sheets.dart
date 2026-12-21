@@ -15,7 +15,8 @@ class AddPlaceResult {
   final String name;
   final String category;
   final String status; // visited | wishlist
-  const AddPlaceResult(this.name, this.category, this.status);
+  final PlaceImageCandidate? image;
+  const AddPlaceResult(this.name, this.category, this.status, {this.image});
 }
 
 /// 장소 추가 미니 시트: 이름·분류만 채우고 두 버튼 중 하나로 저장.
@@ -26,11 +27,15 @@ class AddPlaceSheet extends StatefulWidget {
   final String? error;
   final Future<void> Function(AddPlaceResult result) onSave;
 
+  /// Looks up cover photo candidates for a place name. Null hides the picker.
+  final Future<List<PlaceImageCandidate>> Function(String query)? loadImages;
+
   const AddPlaceSheet({
     super.key,
     required this.initialName,
     required this.initialCategory,
     required this.onSave,
+    this.loadImages,
     this.saving = false,
     this.error,
   });
@@ -46,10 +51,61 @@ class _AddPlaceSheetState extends State<AddPlaceSheet> {
   String? _nameError;
   String? _error;
 
+  // 대표 사진 후보: 이름이 바뀌면 잠시 뒤 다시 찾는다. 고르지 않으면 사진 없이 저장.
+  Timer? _imageDebounce;
+  int _imageSeq = 0;
+  String _imageQuery = '';
+  bool _loadingImages = false;
+  List<PlaceImageCandidate> _images = const [];
+  PlaceImageCandidate? _image;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialName.trim().isNotEmpty) _loadImages(widget.initialName);
+  }
+
   @override
   void dispose() {
+    _imageDebounce?.cancel();
     _name.dispose();
     super.dispose();
+  }
+
+  void _scheduleImages(String name) {
+    if (widget.loadImages == null) return;
+    _imageDebounce?.cancel();
+    _imageDebounce = Timer(
+      const Duration(milliseconds: 700),
+      () => _loadImages(name),
+    );
+  }
+
+  Future<void> _loadImages(String name) async {
+    final load = widget.loadImages;
+    final q = name.trim();
+    if (load == null || q == _imageQuery) return;
+    _imageQuery = q;
+    final seq = ++_imageSeq;
+    if (q.isEmpty) {
+      setState(() {
+        _images = const [];
+        _image = null;
+        _loadingImages = false;
+      });
+      return;
+    }
+    setState(() => _loadingImages = true);
+    final images = await load(q);
+    if (!mounted || seq != _imageSeq) return;
+    setState(() {
+      _images = images;
+      _loadingImages = false;
+      if (_image != null &&
+          !images.any((i) => i.imageUrl == _image!.imageUrl)) {
+        _image = null;
+      }
+    });
   }
 
   Future<void> _submit(String status) async {
@@ -64,7 +120,9 @@ class _AddPlaceSheetState extends State<AddPlaceSheet> {
       _error = null;
     });
     try {
-      await widget.onSave(AddPlaceResult(name, _category, status));
+      await widget.onSave(
+        AddPlaceResult(name, _category, status, image: _image),
+      );
     } catch (_) {
       if (mounted) {
         setState(() => _error = '장소를 저장하지 못했어요. 다시 시도해 주세요.');
@@ -87,10 +145,22 @@ class _AddPlaceSheetState extends State<AddPlaceSheet> {
           controller: _name,
           enabled: !_saving,
           error: _nameError,
-          onChanged: (_) {
+          onChanged: (value) {
             if (_nameError != null) setState(() => _nameError = null);
+            _scheduleImages(value);
           },
         ),
+        if (widget.loadImages != null &&
+            (_loadingImages || _images.isNotEmpty)) ...[
+          const SizedBox(height: V2Space.x3),
+          _PlaceImagePicker(
+            loading: _loadingImages,
+            images: _images,
+            selected: _image,
+            enabled: !_saving,
+            onSelect: (image) => setState(() => _image = image),
+          ),
+        ],
         const SizedBox(height: V2Space.x3),
         Wrap(
           spacing: V2Space.x2,
@@ -135,6 +205,141 @@ class _AddPlaceSheetState extends State<AddPlaceSheet> {
           '별점과 한마디는 나중에 남길 수 있어요',
           textAlign: TextAlign.center,
           style: V2Text.cap,
+        ),
+      ],
+    );
+  }
+}
+
+/// 대표 사진 고르기: 이미지 검색 후보를 작게 보여 주고 한 장(또는 없음)을 고른다.
+class _PlaceImagePicker extends StatelessWidget {
+  final bool loading;
+  final List<PlaceImageCandidate> images;
+  final PlaceImageCandidate? selected;
+  final bool enabled;
+  final ValueChanged<PlaceImageCandidate?> onSelect;
+
+  const _PlaceImagePicker({
+    required this.loading,
+    required this.images,
+    required this.selected,
+    required this.enabled,
+    required this.onSelect,
+  });
+
+  static const double _size = 64;
+
+  Widget _tile(
+    V2Palette p, {
+    required Key key,
+    required String label,
+    required bool isSelected,
+    required Widget child,
+    required VoidCallback onTap,
+  }) {
+    return Semantics(
+      button: true,
+      selected: isSelected,
+      label: label,
+      child: GestureDetector(
+        key: key,
+        onTap: enabled ? onTap : null,
+        child: Container(
+          width: _size,
+          height: _size,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: isSelected ? p.primary : p.line,
+              width: isSelected ? 3 : 1,
+            ),
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(isSelected ? 9 : 11),
+            child: ExcludeSemantics(child: child),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = V2Palette.of(context);
+    final source = selected?.sourceName;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text('대표 사진', style: V2Text.cap.copyWith(color: p.sub)),
+        const SizedBox(height: V2Space.x2),
+        SizedBox(
+          height: _size,
+          child: loading && images.isEmpty
+              ? Row(
+                  children: [
+                    for (var i = 0; i < 4; i++) ...[
+                      Container(
+                        width: _size,
+                        height: _size,
+                        decoration: BoxDecoration(
+                          color: p.soft,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      const SizedBox(width: V2Space.x2),
+                    ],
+                  ],
+                )
+              : ListView.separated(
+                  key: const Key('map_add_images'),
+                  scrollDirection: Axis.horizontal,
+                  itemCount: images.length + 1,
+                  separatorBuilder: (_, _) => const SizedBox(width: V2Space.x2),
+                  itemBuilder: (context, i) {
+                    if (i == 0) {
+                      return _tile(
+                        p,
+                        key: const Key('map_add_image_none'),
+                        label: '사진 없이 저장',
+                        isSelected: selected == null,
+                        onTap: () => onSelect(null),
+                        child: ColoredBox(
+                          color: p.soft,
+                          child: Center(
+                            child: Text(
+                              '사진\n없이',
+                              textAlign: TextAlign.center,
+                              style: V2Text.cap.copyWith(color: p.sub),
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+                    final image = images[i - 1];
+                    return _tile(
+                      p,
+                      key: Key('map_add_image_$i'),
+                      label: '후보 사진 $i',
+                      isSelected: selected?.imageUrl == image.imageUrl,
+                      onTap: () => onSelect(image),
+                      child: Image.network(
+                        image.thumbnailUrl,
+                        fit: BoxFit.cover,
+                        cacheWidth: 192,
+                        webHtmlElementStrategy: WebHtmlElementStrategy.fallback,
+                        errorBuilder: (_, _, _) => ColoredBox(color: p.soft),
+                      ),
+                    );
+                  },
+                ),
+        ),
+        const SizedBox(height: V2Space.x1),
+        Text(
+          selected == null
+              ? '검색으로 찾은 사진이에요. 이 장소가 맞는 사진만 골라 주세요'
+              : '출처: ${source ?? '웹 검색'}',
+          style: V2Text.cap.copyWith(color: p.muted),
         ),
       ],
     );
@@ -252,7 +457,8 @@ class _PlaceDetailBodyState extends State<PlaceDetailBody> {
     final date = formattedDate(_pin['visit_date']);
     final tags = extractPinTags(_pin);
     final memo = cleanPinMemo(_pin['memo']);
-    final photo = _mediaUrl('${_pin['media_url'] ?? ''}');
+    final cover = pinCoverPhoto(_pin, posts: widget.posts);
+    final photo = _mediaUrl(cover?.raw ?? '');
     final linked = linkedSetlogPostsForMap(_pin, widget.posts);
     final creator = _author(_pin['user_id']);
 
@@ -301,6 +507,7 @@ class _PlaceDetailBodyState extends State<PlaceDetailBody> {
               child: Image.network(
                 photo,
                 fit: BoxFit.cover,
+                webHtmlElementStrategy: WebHtmlElementStrategy.fallback,
                 errorBuilder: (_, _, _) => V2PhotoPlaceholder(
                   seed: _pin['id'] ?? 0,
                   aspectRatio: 16 / 9,
@@ -308,6 +515,14 @@ class _PlaceDetailBodyState extends State<PlaceDetailBody> {
               ),
             ),
           ),
+          if (cover?.source != null) ...[
+            const SizedBox(height: V2Space.x1),
+            Text(
+              '사진 출처: ${cover!.source}',
+              key: const Key('map_detail_photo_source'),
+              style: V2Text.cap.copyWith(color: p.muted),
+            ),
+          ],
         ],
         const SizedBox(height: V2Space.x2),
         Text(
