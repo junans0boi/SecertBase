@@ -53,6 +53,7 @@ GET    /retention/afterglow/beta/summary
 GET|POST /map
 PATCH|DELETE /map/:id
 GET    /places/search
+GET    /places/images
 GET    /history
 DELETE /history/moments/:id, /history/pins/:id
 GET    /history/export
@@ -742,6 +743,43 @@ place_search_not_configured
 place_search_failed
 ```
 
+### GET `/places/images`
+
+Returns candidate photos for a place from Kakao (Daum) image search, using `KAKAO_REST_API_KEY`. Results are mostly blog and review-site photos, so the app shows them as choices and the user picks one (or none); nothing is attached automatically. The backend drops shopping product images (`shop-phinf.pstatic.net`) and keeps at most one photo per source post (`sourceUrl`).
+
+Query parameters:
+
+```text
+q=깡우동 까치산역점
+limit=6        # 1–10, default 6
+```
+
+Response:
+
+```json
+{
+  "ok": true,
+  "images": [
+    {
+      "imageUrl": "https://postfiles.pstatic.net/.../photo.jpg",
+      "thumbnailUrl": "https://search3.kakaocdn.net/argon/130x130_85_c/...",
+      "sourceUrl": "http://blog.naver.com/...",
+      "sourceName": "네이버블로그",
+      "width": 720,
+      "height": 1280
+    }
+  ]
+}
+```
+
+Failure reasons:
+
+```text
+missing_query
+place_images_not_configured
+place_images_failed
+```
+
 ### GET `/map`
 
 Returns map pins scoped to the requesting user. If the user belongs to a couple, the response includes that couple's pins; otherwise it includes only the user's own pins.
@@ -775,9 +813,14 @@ Request:
   "created_by": "ABC123",
   "user_id": 1,
   "status": "visited",
-  "emotion_tags": ["또 가자", "사진 맛집"]
+  "emotion_tags": ["또 가자", "사진 맛집"],
+  "place_image_url": "https://postfiles.pstatic.net/.../photo.jpg",
+  "place_image_source_url": "http://blog.naver.com/...",
+  "place_image_source_name": "네이버블로그"
 }
 ```
+
+`place_image_*` are optional and hold the photo the user picked from `GET /places/images`. `place_image_url` and `place_image_source_url` must be `http(s)` URLs (max 2048 chars), otherwise the request fails with `invalid_place_image_url`. A photo the couple uploads (`media_url`) is shown before the place photo.
 
 Response:
 
@@ -810,6 +853,8 @@ Request:
   "emotion_tags": ["또 가자"]
 }
 ```
+
+Sending `place_image_url` (with optional `place_image_source_url` / `place_image_source_name`) replaces the place photo; an empty or `null` `place_image_url` clears all three.
 
 Response:
 

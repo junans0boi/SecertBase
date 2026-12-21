@@ -14,6 +14,7 @@ import { query, transaction } from './db.js';
 import { parseJsonObject } from './shared/json-column.js';
 import { config } from './config.js';
 import { providerState, searchPlaces } from './place-search.js';
+import { parsePlaceImageFields, searchPlaceImages } from './place-images.js';
 import { canEditMapPin, normalizeMapEditorUserId } from './map-ownership.js';
 import { partnerIdForCouple } from './couple-separation.js';
 import {
@@ -4186,6 +4187,28 @@ router.get('/places/search', async (req, res) => {
   }
 });
 
+// 장소 대표 사진 후보 (Kakao 이미지 검색, 사용자가 한 장을 고른다)
+router.get('/places/images', async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim().slice(0, 100);
+    const limitRaw = Number(req.query.limit ?? 6);
+    const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 10) : 6;
+
+    if (!q) {
+      return res.status(400).json({ ok: false, reason: 'missing_query' });
+    }
+    if (!config.KAKAO_REST_API_KEY) {
+      return res.status(503).json({ ok: false, reason: 'place_images_not_configured' });
+    }
+
+    const images = await searchPlaceImages({ query: q, limit, config });
+    res.json({ ok: true, images });
+  } catch (err) {
+    console.error('[API] /places/images GET error:', err);
+    res.status(502).json({ ok: false, reason: 'place_images_failed' });
+  }
+});
+
 // 지도 핀 목록 조회 (couple_id 스코핑)
 router.get('/map', async (req, res) => {
   try {
@@ -4224,13 +4247,18 @@ router.post('/map', upload.single('media'), async (req, res) => {
     if (!coupleId) {
       return res.status(409).json({ ok: false, reason: 'active_couple_required' });
     }
+    const placeImage = parsePlaceImageFields(req.body);
+    if (placeImage.error) {
+      return res.status(400).json({ ok: false, reason: placeImage.error });
+    }
     const userResult = await query('SELECT UserCode FROM Users WHERE UserId = ? LIMIT 1', [uid]);
     const createdBy = userResult.rows[0]?.UserCode;
     const mediaUrl = req.file ? `/uploads/${req.file.filename}` : (req.body.media_url || null);
 
     const result = await query(
-      `INSERT INTO map_pins (place_name, latitude, longitude, category, rating, visit_date, memo, created_by, user_id, couple_id, status, emotion_tags, media_url)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO map_pins (place_name, latitude, longitude, category, rating, visit_date, memo, created_by, user_id, couple_id, status, emotion_tags, media_url,
+         place_image_url, place_image_source_url, place_image_source_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         place_name,
         latitude ?? 0,
@@ -4245,6 +4273,9 @@ router.post('/map', upload.single('media'), async (req, res) => {
         status ?? null,
         emotion_tags ? (typeof emotion_tags === 'string' ? emotion_tags : JSON.stringify(emotion_tags)) : null,
         mediaUrl,
+        placeImage.values?.place_image_url ?? null,
+        placeImage.values?.place_image_source_url ?? null,
+        placeImage.values?.place_image_source_name ?? null,
       ]
     );
 
@@ -4325,6 +4356,17 @@ router.patch('/map/:id', upload.single('media'), async (req, res) => {
       if (!Object.prototype.hasOwnProperty.call(req.body, field) && !(field === 'media_url' && req.file)) continue;
       updates.push(`${field} = ?`);
       params.push(value);
+    }
+
+    const placeImage = parsePlaceImageFields(req.body);
+    if (placeImage.error) {
+      return res.status(400).json({ ok: false, reason: placeImage.error });
+    }
+    if (placeImage.present) {
+      for (const [field, value] of Object.entries(placeImage.values)) {
+        updates.push(`${field} = ?`);
+        params.push(value);
+      }
     }
 
     if (updates.length === 0) {

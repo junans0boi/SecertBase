@@ -9,7 +9,7 @@ const defaultQuery = async (...args) => {
 export const REQUIRED_SCHEMA = Object.freeze({
   Users: ['IsDeleted', 'DeletedAt'],
   setlog_posts: ['map_pin_id', 'session_id', 'position', 'client_request_id'],
-  map_pins: ['media_url'],
+  map_pins: ['media_url', 'place_image_url', 'place_image_source_url', 'place_image_source_name'],
   setlog_reactions: [],
   device_tokens: ['token', 'revoked_at'],
   couple_notes: [
