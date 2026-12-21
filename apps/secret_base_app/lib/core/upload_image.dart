@@ -75,6 +75,8 @@ class _UploadImageState extends State<UploadImage> {
       fit: widget.fit,
       gaplessPlayback: true,
       cacheWidth: px,
+      // 웹: CORS 헤더가 없는 외부 사진(장소 대표 사진 등)은 <img>로 그린다.
+      webHtmlElementStrategy: WebHtmlElementStrategy.fallback,
       errorBuilder: (context, _, _) {
         if (!_original && url != original) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
